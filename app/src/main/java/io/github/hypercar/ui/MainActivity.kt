@@ -192,6 +192,27 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+    private var connectOnResume = false
+
+    override fun onStart() {
+        super.onStart()
+        connectOnResume = true
+    }
+
+    /** 每次进入前台自动等同于点一次「启动连接」。 */
+    override fun onResume() {
+        super.onResume()
+        if (!connectOnResume) return
+        connectOnResume = false
+        // 已有会话时不重复发起（否则会重启正在等待的协商）；手动停止后的 10 分钟暂停期内也不打扰。
+        if (HyperCarRepo.hasCurrentSession ||
+            io.github.hypercar.autowake.AutomaticConnectionResume.remaining(applicationContext) > 0) return
+        val host = WeakReference(this)
+        HyperCarRepo.connect(applicationContext) { stillWaiting, request ->
+            host.get()?.requestDiscoverability(stillWaiting, request)
+        }
+    }
+
     @Suppress("DEPRECATION")
     override fun onRetainCustomNonConfigurationInstance(): Any? = pendingDiscoverability
 
