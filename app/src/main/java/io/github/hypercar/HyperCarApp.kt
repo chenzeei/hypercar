@@ -34,12 +34,6 @@ class HyperCarApp : Application() {
         HyperCarRepo.log("DEVICE-NAME: display=${io.github.hypercar.bluetooth.LocalDeviceName.snapshot()}（会话开始时读取，不修改系统蓝牙名）")
         if (SettingsStore.autoConnect) HyperCarRepo.startAutomaticListening(this)
         io.github.hypercar.carui.MusicNotificationListener.sync(this)
-        // 进程一启动（哪怕全程在后台）就等同于点一次「启动连接」；已有会话或手动停止的暂停期内跳过。
-        if (SettingsStore.projectionTarget == io.github.hypercar.settings.ProjectionTarget.CarPlay &&
-            !HyperCarRepo.hasCurrentSession &&
-            io.github.hypercar.autowake.AutomaticConnectionResume.remaining(this) == 0L) {
-            HyperCarRepo.connect(this)
-        }
         // 触发 RustCoreBridge 类加载（loadLibrary + nativeInitLogger）。
         // 注意：这里绝不能再 setListener(null)——Repo 刚注册的监听会被清掉。
         RustCoreBridge.nativeIsRunning()
