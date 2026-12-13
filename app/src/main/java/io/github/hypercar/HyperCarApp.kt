@@ -11,6 +11,7 @@ import io.github.hypercar.carui.CarUiSettings
 import io.github.hypercar.core.RustCoreBridge
 import io.github.hypercar.session.HyperCarRepo
 import io.github.hypercar.settings.SettingsStore
+import kotlinx.coroutines.launch
 
 class HyperCarApp : Application() {
 
@@ -35,6 +36,17 @@ class HyperCarApp : Application() {
         HyperCarRepo.log("DEVICE-NAME: display=${io.github.hypercar.bluetooth.LocalDeviceName.snapshot()}（会话开始时读取，不修改系统蓝牙名）")
         if (SettingsStore.autoConnect) HyperCarRepo.startAutomaticListening(this)
         io.github.hypercar.carui.MusicNotificationListener.sync(this)
+        // 进程一启动（哪怕全程在后台）就等同于点一次「启动连接」。
+        // 先等 Shizuku 授权就绪（最多约 3.5s，与自动监听同一套等待），再发起，避免抢在 shell 能力之前把本轮连接占掉；
+        // 已有会话、非 CarPlay 目标或手动停止后的 10 分钟暂停期内跳过。
+        kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Default).launch {
+            if (!io.github.hypercar.shizuku.ShizukuTools.isReady) io.github.hypercar.shizuku.ShizukuTools.awaitWakeGrant()
+            if (SettingsStore.projectionTarget == io.github.hypercar.settings.ProjectionTarget.CarPlay &&
+                !HyperCarRepo.hasCurrentSession &&
+                io.github.hypercar.autowake.AutomaticConnectionResume.remaining(this@HyperCarApp) == 0L) {
+                HyperCarRepo.connect(this@HyperCarApp)
+            }
+        }
         // 触发 RustCoreBridge 类加载（loadLibrary + nativeInitLogger）。
         // 注意：这里绝不能再 setListener(null)——Repo 刚注册的监听会被清掉。
         RustCoreBridge.nativeIsRunning()
