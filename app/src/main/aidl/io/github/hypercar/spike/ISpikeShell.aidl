@@ -10,6 +10,8 @@ import io.github.hypercar.spike.ICallAudioRoute;
 import io.github.hypercar.spike.IMapCardTouchAdmission;
 import io.github.hypercar.spike.IPlaybackMediaRefreshAdmission;
 
+import io.github.hypercar.spike.IWechatAudioOffer;
+
 interface ISpikeShell {
     /** 返回 "OK id=<n> flags=0x<hex>" 或 "ERR ..."。 */
     String createDisplay(IBinder owner, in Surface surface, int width, int height, int dpi, int flags, String name);
@@ -69,7 +71,7 @@ interface ISpikeShell {
 
     /** Copy only the focused native AMap card's UID-owned layers into the caller's bounded RGBA buffer. */
     int[] captureInstrumentMap(IBinder owner, int displayId, int width, int height,
-                               int areaWidth, int areaHeight, boolean fillBackground, in SharedMemory pixels);
+                               int areaWidth, int areaHeight, boolean fillBackground, int cropLeft, in SharedMemory pixels);
 
     ParcelFileDescriptor openCallAudio(IBinder owner, long token, long offer, String callId, int rate, ICallAudioRoute route);
     void closeCallAudio(long token);
@@ -90,7 +92,7 @@ interface ISpikeShell {
     /** Capture identity plus main-page status, status alone, or ["focused", parentUniqueId] for focus without pixels. */
     String[] observeCarWithMap();
     int[] captureCarWithMap(IBinder owner, in String[] identity,
-                           int areaWidth, int areaHeight, boolean fillBackground, in SharedMemory pixels);
+                           int areaWidth, int areaHeight, boolean fillBackground, int cropLeft, in SharedMemory pixels);
     /** Media pipe includes a byte count and CLOCK_MONOTONIC sample timestamp per block. */
     ParcelFileDescriptor[] startTimedAudioCapture(IBinder owner, int navigationUid);
 
@@ -108,4 +110,9 @@ interface ISpikeShell {
 
     /** Release the owned media display only if Android confirms it will finish the remaining activities. */
     String closeMediaCardDisplay(int displayId);
+
+    /** Read-only discovery restricted to Car+ owned virtual displays. */
+    String[] observeCarPlusMap();
+    ParcelFileDescriptor[] startWechatSplitCapture(IBinder owner, int navigationUid, int wechatUid, IWechatAudioOffer offer);
+    void setWechatIncoming(IBinder owner, boolean incoming);
 }

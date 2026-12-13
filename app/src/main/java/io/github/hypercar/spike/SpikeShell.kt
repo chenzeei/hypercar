@@ -104,6 +104,11 @@ object SpikeShell {
         service?.startSplitAudioCapture(owner, navigationUid)
     fun startTimedAudioCapture(owner: IBinder, navigationUid: Int): Array<android.os.ParcelFileDescriptor>? =
         service?.startTimedAudioCapture(owner, navigationUid)
+    internal fun startWechatSplitCapture(owner: IBinder, navUid: Int, wxUid: Int, offer: IWechatAudioOffer) =
+        requestOutputJournal()?.startWechatSplitCapture(owner, navUid, wxUid, offer)
+    internal fun setWechatIncoming(owner: IBinder, incoming: Boolean) {
+        service?.setWechatIncoming(owner, incoming)
+    }
     fun stopAudioCapture() { service?.stopAudioCapture() }
     fun requestPlaybackMediaRefresh(owner: IBinder, admission: IPlaybackMediaRefreshAdmission): Boolean =
         service?.requestPlaybackMediaRefresh(owner, admission) == true
@@ -220,27 +225,25 @@ object SpikeShell {
     fun prepareProjection(retainedMapName: String): String =
         call("prepareProjection") { it.prepareProjection(retainedMapName) }
 
-    internal fun captureInstrumentMap(id: Int, w: Int, h: Int, areaWidth: Int, areaHeight: Int,
-                                      fillBackground: Boolean): android.graphics.Bitmap? {
+    internal fun captureInstrumentMap(id: Int, w: Int, h: Int, plan: InstrumentMapCapture): android.graphics.Bitmap? {
         val shell = service ?: return null
-        val plan = InstrumentMapCapture.plan(w, h, areaWidth, areaHeight, fillBackground) ?: return null
         return readMapPixels(plan) { memory ->
-            shell.captureInstrumentMap(displayOwner, id, w, h, areaWidth, areaHeight, fillBackground, memory)
+            shell.captureInstrumentMap(displayOwner, id, w, h, plan.areaWidth, plan.areaHeight,
+                plan.fillBackground, plan.left, memory)
         }
     }
 
-    internal fun observeCarWithMap(expected: IBinder): Array<String>? {
+    internal fun observeCarWithMap(expected: IBinder, carPlus: Boolean): Array<String>? {
         val bound = currentBinding()?.service?.takeIf { it.asBinder() === expected } ?: return null
-        return runCatching { bound.observeCarWithMap() }.getOrNull()
+        return runCatching { if (carPlus) bound.observeCarPlusMap() else bound.observeCarWithMap() }.getOrNull()
             .takeIf { userServiceBinder === expected }
     }
 
-    internal fun captureCarWithMap(expected: IBinder, source: CarWithMapIdentity, areaWidth: Int, areaHeight: Int,
-                                   fillBackground: Boolean): android.graphics.Bitmap? {
+    internal fun captureCarWithMap(expected: IBinder, source: CarWithMapIdentity, plan: InstrumentMapCapture): android.graphics.Bitmap? {
         val bound = currentBinding()?.service?.takeIf { it.asBinder() === expected } ?: return null
-        val plan = InstrumentMapCapture.plan(source.width, source.height, areaWidth, areaHeight, fillBackground) ?: return null
         val image = readMapPixels(plan) { memory ->
-            bound.captureCarWithMap(processHost, source.wire(), areaWidth, areaHeight, fillBackground, memory)
+            bound.captureCarWithMap(processHost, source.wire(), plan.areaWidth, plan.areaHeight,
+                plan.fillBackground, plan.left, memory)
         } ?: return null
         if (userServiceBinder === expected) return image
         image.recycle()
@@ -255,6 +258,9 @@ object SpikeShell {
                 if (size.size != 2 || !plan.accepts(size[0], size[1])) return null
                 val buffer = memory.mapReadOnly()
                 try {
+                    // The shell checks the complete readback. Only the client knows which
+                    // part of a legacy image will remain after cropping away the side panel.
+                    if (plan.isFallback && !plan.hasMapPixels(buffer.asIntBuffer(), size[0], size[1])) return null
                     val bitmap = android.graphics.Bitmap.createBitmap(size[0], size[1], android.graphics.Bitmap.Config.ARGB_8888)
                     try { bitmap.apply { copyPixelsFromBuffer(buffer) } }
                     catch (error: Throwable) { bitmap.recycle(); throw error }
@@ -376,7 +382,7 @@ object SpikeShell {
             putString(ShizukuApiConstants.USER_SERVICE_ARG_PROCESS_NAME, "spike")
             putBoolean(ShizukuApiConstants.USER_SERVICE_ARG_DEBUGGABLE, BuildConfig.DEBUG)
             // UserService revisions also distinguish local installs sharing the same versionCode.
-            putInt(ShizukuApiConstants.USER_SERVICE_ARG_VERSION_CODE, BuildConfig.VERSION_CODE + 36)
+            putInt(ShizukuApiConstants.USER_SERVICE_ARG_VERSION_CODE, BuildConfig.VERSION_CODE + 38)
         }
         synchronized(bindingState) { binding = attempt }
         SpikeReport.add("SHELL", "调用 bindUserService → ${context.packageName}:spike")

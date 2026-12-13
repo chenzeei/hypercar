@@ -88,8 +88,13 @@ internal class WifiIap2Protocol(
     private val audiMib3 = profileId == "audi_mib3"
     private val bmwId85 = profileId == "bmw_id85"
     private val requireBmwChallengeProof = bmwId85 && deviceUuidProfileId.ifEmpty { profileId } == "bmw_id85"
+    private val synAckConfirmationLabel = when (deviceUuidProfileId.ifEmpty { profileId }) {
+        HeadUnitProfiles.HONDA_HFT1_ID -> "HFT1"
+        HeadUnitProfiles.BMW_ID9.id -> "ID9"
+        else -> null
+    }
     private val engine = Iap2LinkEngine(reliableTransport = true, declaredWindow = 32, socketWriteFeedback = socketWriteFeedback,
-        acceptWifiSynAckConfirmation = deviceUuidProfileId.ifEmpty { profileId } == HeadUnitProfiles.HONDA_HFT1_ID)
+        acceptWifiSynAckConfirmation = synAckConfirmationLabel != null)
     private var parser = Iap2Csm.Parser()
     private val media = Iap2MediaSession(log, keyWithRegistration = ::forwardMediaKey)
     private val nowPlaying = Iap2NowPlayingSession(nowPlayingProvider, log, initializeArtworkWithEmptyFile = true,
@@ -152,6 +157,8 @@ internal class WifiIap2Protocol(
     private var pendingCallCommandIngressStart = 0L
     private var destinationReceiveEnabled = true // Preserve peers that never declare a receive list.
     private val destinationFragments = ControlPrefixDeadlines()
+    @Volatile var verifiedMfiKey: java.security.PublicKey? = null
+        private set
     private var authenticated = false
     private val hudReplayHistory = HudReplayHistory()
     private val receiverTripCache = if (profileId in setOf("bmw_id85", "bmw_id6", "bmw_id9"))
@@ -301,6 +308,7 @@ internal class WifiIap2Protocol(
             destinationFragments.clear()
             hudStopFragments.clear()
             holdHudFirstWrite = false
+            verifiedMfiKey = null
             authenticated = false
             subscriptions.reset()
             navigation = RouteGuidanceSession(hudReplayHistory, receiverTripCache, log = log)
@@ -314,7 +322,7 @@ internal class WifiIap2Protocol(
         // Metadata only: never log CSM certificate/challenge/signature payloads.
         engine.onFrameReceived = { ctl, seq, ack, session, size -> trace("RX", ctl, seq, ack, session, size) }
         engine.onWifiSynAckConfirmation = { detail ->
-            if (tracedFrames <= 128) log("LINK HFT1 final SYN|ACK $detail")
+            if (tracedFrames <= 128) log("LINK $synAckConfirmationLabel final SYN|ACK $detail")
         }
         engine.onFrameSent = { ctl, seq, ack, session, size -> trace("TX", ctl, seq, ack, session, size) }
         engine.onPeerSynchronizationAdopted = { sync ->
@@ -806,6 +814,7 @@ internal class WifiIap2Protocol(
         log("AUTH AA03 signature=verified elapsedSinceSubmitMs=${now - proof.submittedAt}")
         send(0xaa05)
         if (failed) return
+        verifiedMfiKey = proof.verifier.publicKey
         authenticated = true
         // A 1D01 already in this ingress batch cannot answer a 1D00 we have yet to send.
         phase = "POST_AUTH"

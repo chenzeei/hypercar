@@ -332,13 +332,6 @@ pub(crate) fn request_fresh_video(owner: u64) {
     }
 }
 
-pub(crate) fn report_video_rate_failure(owner: u64, fps: u32) {
-    let slot = SOURCE.lock();
-    if let Some(source) = slot.current.as_ref().filter(|s| s.owner == owner) {
-        source.stop.report_video_rate_failure(fps);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -370,7 +363,7 @@ mod tests {
         let mut feed=Feed::default();
         let rate=feed.media_rate.subscribe();
         feed.receive(CarLifeEvent::AudioInit{tts:false,rate:44100,channels:2});
-        feed.receive(CarLifeEvent::VoiceAudioInit{rate:16000,channels:1});
+        feed.receive(CarLifeEvent::VoiceAudioInit{rate:16000,channels:1,generation:None});
         feed.receive(CarLifeEvent::AudioInit{tts:true,rate:24000,channels:1});
         feed.receive(CarLifeEvent::AudioStop{tts:false});
         assert_eq!(*rate.borrow(),Some(44100));
