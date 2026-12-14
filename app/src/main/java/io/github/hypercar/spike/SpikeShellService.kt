@@ -13,6 +13,7 @@ import android.os.Process
 import android.os.SystemClock
 import android.os.UserHandle
 import android.util.Log
+import android.view.Display
 import android.view.InputDevice
 import android.view.InputEvent
 import android.view.MotionEvent
@@ -63,6 +64,22 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
     private val hostContext = ShellHostContext(context?.takeIf { it.packageName == BuildConfig.APPLICATION_ID },
         { it.applicationInfo.uid }, ::packageContextForCaller)
     private val appContext: Context? get() = hostContext.context
+
+    override fun divertedPlaybackCounts(): IntArray {
+        val context = appContext ?: return intArrayOf()
+        val uid = context.applicationInfo.uid
+        if (android.os.Binder.getCallingUid() != uid) return intArrayOf()
+        val identity = android.os.Binder.clearCallingIdentity()
+        return try {
+            val audio = checkNotNull(context.getSystemService(android.media.AudioManager::class.java))
+            io.github.hypercar.yadea.HeadsetPlayback.divertedCounts(audio, uid)
+        } catch (_: Exception) {
+            intArrayOf()
+        } finally {
+            android.os.Binder.restoreCallingIdentity(identity)
+        }
+    }
+
     private val callAudioLifetime = CallAudioServiceLifetime()
     private val idle = ShellServiceIdle(SystemClock.elapsedRealtime(), IDLE_TIMEOUT_MS)
     private val idleExecutor = Executors.newSingleThreadScheduledExecutor { task ->
@@ -491,6 +508,29 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
             runCatching { setPhysicalScreenPower(true) }
         }
         "OK released=$had"
+    }
+
+    override fun restoreProjectionDisplayPower(owner: IBinder, displayId: Int): String = synchronized(lock) {
+        // Keep release and surface detachment serialized with the per-display request.
+        if (displayId <= 0 || !owner.isBinderAlive || !displayLease.owns(owner)) return@synchronized "stale"
+        val vd = displays[displayId] ?: return@synchronized "missing"
+        runCatching {
+            val target = vd.display
+            if (!target.isValid || target.displayId != displayId || vd.surface?.isValid != true ||
+                (target.name != "hypercar-d1" && !target.name.startsWith("hypercar-map-"))) return@synchronized "inactive"
+            if (target.state != Display.STATE_OFF) return@synchronized "already_changed"
+            // This is deliberately display-scoped. Never use a device wake or a global power fallback.
+            val api = Class.forName("android.hardware.display.DisplayManagerGlobal")
+            val instance = api.getMethod("getInstance").invoke(null)
+            val identity = android.os.Binder.clearCallingIdentity()
+            val result = try {
+                api.getMethod("requestDisplayPower", Integer.TYPE, Integer.TYPE)
+                    .invoke(instance, displayId, Display.STATE_ON)
+            } finally {
+                android.os.Binder.restoreCallingIdentity(identity)
+            }
+            "accepted=$result"
+        }.getOrElse { "failed=${(it.cause ?: it).javaClass.simpleName}" }
     }
 
     override fun updateDisplaySurface(displayId: Int, surface: Surface?, width: Int, height: Int, dpi: Int): String = synchronized(lock) {

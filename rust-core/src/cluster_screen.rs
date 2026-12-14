@@ -248,6 +248,8 @@ fn candidate_diagnostic(index: usize, display: &Value, candidate: Result<&Displa
     };
     let mut line = format!("type111[{index}] uuid_field={uuid_field} widthPixels={} heightPixels={} initialViewArea={} viewAreas={view_count}",
         number(display.get("widthPixels")), number(display.get("heightPixels")), number(initial));
+    line.push_str(&format!(" maxFPS={}", airplay::display_max_fps(display)
+        .map_or_else(|| number(display.get("maxFPS")), |fps| fps.to_string())));
     // Use the selected view when supplied. Bound output and never dump raw plist strings.
     let view_index = initial.and_then(Value::as_int).and_then(|index| usize::try_from(index).ok()).unwrap_or(0);
     if let Some(view) = areas.and_then(|areas| areas.get(view_index)) {
@@ -1977,9 +1979,44 @@ fn current_main_connection(session: &ScreenSession) -> Option<u64> {
     // Release the pipeline lock before inspecting the same modes lock used by the pump's install path.
     let main = main_snapshot(&session.params.pipeline, |p| p.main_video_connection.clone())?;
     if let Some((modes, revision)) = main.resource_grant {
-        if !main_snapshot(&modes, |m| m.can_restore_screen(revision)) { return None; }
+        if !main_snapshot(&modes, |m| m.owns_main_transport(revision)) { return None; }
     }
     Some(main.id)
+}
+
+// Only an established instrument stream may wait for a temporary main-screen
+// borrow. SETUP, probes and every actual frame write still require a live main.
+struct InstrumentMainLease {
+    modes: Arc<parking_lot::Mutex<crate::modes::Modes>>,
+    permanent: u64,
+    revision: u64,
+}
+
+impl InstrumentMainLease {
+    fn capture(session: &ScreenSession, connection: u64) -> Option<Self> {
+        let (modes, revision) = main_snapshot(&session.params.pipeline, |p| {
+            p.main_video_connection.as_ref().filter(|m| m.id == connection)?.resource_grant.clone()
+        })?;
+        let permanent = main_snapshot(&modes, |m| m.phone_screen_lease())?;
+        Some(Self { modes, permanent, revision })
+    }
+
+    // None retires the stream. Some(None) waits for the borrowed screen or its
+    // replacement sender. Only a sender installed on this very lease can resume.
+    fn after_borrow(&mut self, session: &ScreenSession) -> Option<Option<u64>> {
+        let (permanent, revision, owned) = main_snapshot(&self.modes, |m|
+            (m.phone_screen_lease(), m.main_transport_generation(), m.screen_owned()));
+        if permanent != Some(self.permanent) || revision == self.revision { return None; }
+        if !owned || !session.owned.load(Ordering::Acquire) { return Some(None); }
+        let Some(main) = main_snapshot(&session.params.pipeline, |p| p.main_video_connection.clone()) else {
+            return Some(None);
+        };
+        let (modes, installed) = main.resource_grant?;
+        if !Arc::ptr_eq(&modes, &self.modes) { return None; }
+        if installed != revision { return Some(None); }
+        self.revision = revision;
+        Some(Some(main.id))
+    }
 }
 
 fn with_current_main(session: &ScreenSession, connection: u64,
@@ -2006,7 +2043,7 @@ fn with_current_main_modes(session: &ScreenSession, connection: u64,
         Some(guard)
     } else { None };
     if let Some((_, revision)) = &main.resource_grant {
-        if !modes.as_ref()?.can_restore_screen(*revision) { return None; }
+        if !modes.as_ref()?.owns_main_transport(*revision) { return None; }
     }
     let Some(pipeline) = session.params.pipeline.try_lock() else { return busy(); };
     if !session.owned.load(Ordering::Acquire) || pipeline.main_video_connection.as_ref()?.id != connection { return None; }
@@ -2046,11 +2083,12 @@ impl From<&str> for StreamError {
 }
 
 async fn wait_for_next_map_frame(requests: &mut watch::Receiver<Request>, selected: impl Fn(&Request) -> bool,
-    (options_revision, guidance): (u64, u64), round: u64, written_keyframe: u64, fps: i32, map_status: fn() -> MapStatus,
+    (options_revision, guidance): (u64, u64), round: u64, written_keyframe: u64, display: &Display, map_status: fn() -> MapStatus,
     expected_source: Option<(u64, u64)>) {
     let written = tokio::time::Instant::now();
-    let next_refresh = written + Duration::from_secs(1);
-    let next_update = written + Duration::from_millis(1000 / fps as u64);
+    let next_update = written + Duration::from_millis(1000 / display.encoder_fps as u64);
+    // The IC's moving base map does not require a new maneuver or scene revision.
+    let next_refresh = if display.bmw_instrument { next_update } else { written + Duration::from_secs(1) };
     loop {
         let layout_changed = {
             let current = requests.borrow_and_update();
@@ -2241,6 +2279,7 @@ async fn probe_instrument_first_frame<S: MapSource>(display: &Display, session: 
     let mut sender = ScreenSender::new(socket.into_split().1, ScreenCipher::ChaCha(airplay::stream_key(shared, conn as u64)),
         display.width as u32, display.height as u32, false);
     sender.mark_instrument_probe(trace, conn);
+    sender.attach_instrument_diagnostics(&session.params.pipeline, conn, &display.uuid);
     let sender = retirement.stream.sender_until_teardown.insert(Box::new(sender));
     let mut selection = rx.clone();
     let selected = match tokio::time::timeout_at(show_deadline, selection.wait_for(selection_changed)).await {
@@ -2437,9 +2476,11 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
         if !selected(&current) { return Ok(()); }
         (current.grant_since, current.first_idr_written.clone(), current.keyframe_baseline)
     };
+    let mut lease = InstrumentMainLease::capture(session, main_connection);
+    let bound_main = AtomicU64::new(main_connection);
     let grant_current = || {
         let selected = selected(&rx.borrow());
-        selected && active_main_connection(session, grant) == Some(main_connection)
+        selected && active_main_connection(session, grant) == Some(bound_main.load(Ordering::Relaxed))
     };
     let authorized = || grant_current() && encoder.is_current();
     let (source_card, prepared_scene, overlap) = match &start {
@@ -2471,7 +2512,7 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
     };
     let check_frame = |write: &mut dyn FnMut() -> io::Result<usize>, frame: &MapFrame, require_ready: bool, deadline, source| {
         if !grant.load(Ordering::Acquire) { return None; }
-        with_current_main(session, main_connection, || {
+        with_current_main(session, bound_main.load(Ordering::Relaxed), || {
             let current = rx.borrow();
             if !selected(&current) || current.options_revision != frame.options_revision || current.keyframe != frame.keyframe {
                 return None;
@@ -2572,6 +2613,7 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
                     let mut sender = ScreenSender::new(write, ScreenCipher::ChaCha(airplay::stream_key(shared, conn as u64)),
                         display.width as u32, display.height as u32, false);
                     sender.mark_instrument_map();
+                    sender.attach_instrument_diagnostics(&session.params.pipeline, conn, &display.uuid);
                     sender.set_ownership(grant.clone());
                     Box::new(sender)
                 });
@@ -2624,11 +2666,39 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
                 // Compass and ETA can be redrawn on the already configured decoder.
                 if !overlay_changed {
                     wait_for_next_map_frame(&mut keyframe_requests, selected, (options_revision, frame.guidance), round,
-                        written_keyframe, display.encoder_fps, map_status, Some((map.card, frame.scene))).await;
+                        written_keyframe, display, map_status, Some((map.card, frame.scene))).await;
                 }
             }
         }
-        while grant_current() {
+        let mut parked = false;
+        loop {
+            if !grant_current() {
+                if !first_written || !session.session_is_live() || !selected(&rx.borrow()) { break; }
+                match lease.as_mut().and_then(|lease| lease.after_borrow(session)) {
+                    None => break,
+                    Some(None) => {
+                        if !parked {
+                            crate::emit_log(&format!("{log_tag}: main borrowed; holding type111 connection={connection}"));
+                            parked = true;
+                        }
+                        tokio::select! {
+                            _ = wait_for_instrument_session_end(session) => break,
+                            _ = keyframe_requests.wait_for(withdrawn) => break,
+                            _ = tokio::time::sleep(Duration::from_millis(100)) => continue,
+                        }
+                    }
+                    Some(Some(id)) => {
+                        bound_main.store(id, Ordering::Relaxed);
+                        parked = false;
+                        sample = None;
+                        needs_idr = true;
+                        capture_failed_since = None;
+                        idr_attempts = 0;
+                        crate::emit_log(&format!("{log_tag}: main returned; refreshing type111 connection={connection} main={id}"));
+                        continue;
+                    }
+                }
+            }
             if last_progress.elapsed() >= Duration::from_secs(15) {
                 crate::emit_log(&format!("{log_tag}: RTSP#{} type111 progress connection={connection} expired_samples={expired_samples} {}",
                     session.control.trace_id(), sender.diagnostics()));
@@ -2653,11 +2723,11 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
                     break;
                 }
                 if missing {
-                    if !grant_current() { break; }
+                    if !grant_current() { continue; }
                     needs_idr = true;
                     sample = None;
                     if ready && encoder.rebind_card(map.card) {
-                        if !grant_current() { break; }
+                        if !grant_current() { continue; }
                         card.store(map.card, Ordering::Release);
                         crate::emit_log(&format!("{log_tag}: RTSP#{} reusing type111 connection={connection} rebound card={} awaiting IDR",
                             session.control.trace_id(), map.card));
@@ -2671,7 +2741,7 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
                     }
                 }
                 if rebind.since.is_some() {
-                    if !grant_current() { break; }
+                    if !grant_current() { continue; }
                     let live = map_status();
                     if !live.active || live.round != round { break; }
                     if rebind.service && rebind.expired(tokio::time::Instant::now(), live) { break; }
@@ -2685,6 +2755,7 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
                     }
                 }
             } else if !authorized() || !map_ready() {
+                if !grant_current() { continue; }
                 break;
             }
             let (options, options_revision, next_key, presentation) = {
@@ -2807,6 +2878,7 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
                     needs_idr = true;
                     continue;
                 }
+                if !grant_current() { continue; }
                 crate::emit_log("CLUSTER: map unavailable; closing auxiliary output");
                 break;
             };
@@ -2867,7 +2939,7 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
             last_written_options = Some(frame.options_revision);
             last_written_scene = Some(scene);
             wait_for_next_map_frame(&mut keyframe_requests, selected, (frame.options_revision, frame.guidance), round, written_keyframe,
-                display.encoder_fps, map_status, frame_source).await;
+                display, map_status, frame_source).await;
             sample = None;
         }
         Ok(())
@@ -3030,6 +3102,17 @@ mod tests {
         assert_eq!(Offer::Declared(aux()).resolve(&info, &reply).unwrap()[0].encoder_fps, 1);
         let other = Display { uuid: "ba0f617b-aa63-4f5a-97ee-fdb1d85a7170".into(), ..aux() };
         assert!(Offer::Declared(other).resolve(&info, &reply).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn instrument_336_bmw_refreshes_unchanged_guidance_at_bounded_rate() {
+        for (bmw, fps, ms) in [(true, 2, 500), (true, 1, 1000), (false, 2, 1000)] {
+            let (_tx, mut rx) = watch::channel(Request::default());
+            let display = Display { bmw_instrument: bmw, encoder_fps: fps, ..aux() };
+            let start = tokio::time::Instant::now();
+            wait_for_next_map_frame(&mut rx, |_| true, (0, 1), 0, 0, &display, ready_map, Some((1, 0))).await;
+            assert_eq!(start.elapsed(), Duration::from_millis(ms));
+        }
     }
     fn command(id: &str, url: &str) -> Value {
         Value::dict(vec![("params",Value::dict(vec![("uuid",Value::str(id)),("url",Value::str(url))]))])
@@ -5326,6 +5409,62 @@ mod tests {
             assert_eq!(REBINDS.load(Ordering::Acquire), usize::from(drawing));
             drop(commands);
             timeout(Duration::from_secs(1), workers.pop().unwrap()).await.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn camera_borrow_holds_type111_until_instrument_stop_or_refreshes_on_return() {
+        use crate::screen_resource::tests::{read, reply};
+        use tokio::{io::AsyncReadExt, net::TcpListener, time::timeout};
+        for stop_while_borrowed in [true, false] {
+            let (mut f, info, _main, _main_peer) = fixture_with_live_main(false).await;
+            let modes = Arc::new(parking_lot::Mutex::new(crate::modes::Modes::initial()));
+            let pipeline = &f.session.params.pipeline;
+            pipeline.lock().main_video_connection.as_mut().unwrap().resource_grant = Some((modes.clone(), 0));
+            let video = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let allocated = bplist::encode(&Value::dict(vec![("streams", Value::array(vec![Value::dict(vec![
+                ("type", Value::int(111)), ("uuid", Value::str(AUX)),
+                ("dataPort", Value::int(video.local_addr().unwrap().port().into())),
+            ])]))]));
+            let mut workers = Vec::new();
+            let commands = Commands::with_source(&info, &accepted_alt_screen(), f.session.clone(), &mut workers,
+                |_| true, |_, _, _| Some(FixtureMap), ready_map);
+            assert!(commands.handle("showUI", &command(AUX, MAP_URL)));
+            let setup = timeout(Duration::from_secs(2), read(&mut f.car)).await.unwrap();
+            assert!(setup.first_line.starts_with("SETUP "));
+            reply(&mut f.car, &setup, 200, &allocated).await;
+            let (mut peer, _) = timeout(Duration::from_secs(2), video.accept()).await.unwrap().unwrap();
+            assert_eq!(read_instrument_packet(&mut peer).await.0[4], 1);
+            assert_eq!(read_instrument_packet(&mut peer).await.0[4], 0);
+            let change = |fields| assert!(modes.lock().change(&Value::dict(vec![
+                ("resources", Value::array(vec![Value::dict(fields)]))])));
+            change(vec![("resourceID", Value::int(1)), ("transferType", Value::int(3)),
+                ("transferPriority", Value::int(500)), ("unborrowConstraint", Value::int(1000))]);
+            f.session.owned.store(false, Ordering::Release);
+            pipeline.lock().main_video_connection = None;
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(1300)) => (),
+                _ = f.car.read_u8() => panic!("premature instrument teardown"),
+                _ = peer.read_u8() => panic!("instrument closed or sent video during borrow"),
+            }
+            if !stop_while_borrowed {
+                change(vec![("resourceID", Value::int(1)), ("transferType", Value::int(4))]);
+                f.session.owned.store(true, Ordering::Release);
+                assert!(timeout(Duration::from_millis(150), f.car.read_u8()).await.is_err());
+                pipeline.lock().main_video_connection = Some(crate::pipeline::MainVideoConnection {
+                    id: 48, resource_grant: Some((modes.clone(), 2)),
+                });
+                let packet = timeout(Duration::from_secs(2), read_instrument_packet(&mut peer)).await.unwrap();
+                assert_eq!(packet.0[4], 0);
+            }
+            assert!(commands.handle("stopUI", &command(AUX, "")));
+            let teardown = timeout(Duration::from_secs(2), read(&mut f.car)).await.unwrap();
+            assert!(teardown.first_line.starts_with("TEARDOWN "));
+            assert_eq!(teardown.body, stream_body(AUX, None));
+            reply(&mut f.car, &teardown, 200, &[]).await;
+            assert_eq!(timeout(Duration::from_secs(2), peer.read(&mut [0])).await.unwrap().unwrap(), 0);
+            drop(commands);
+            workers.pop().unwrap().await.unwrap();
         }
     }
 
