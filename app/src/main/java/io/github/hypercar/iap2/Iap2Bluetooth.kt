@@ -374,6 +374,7 @@ class Iap2Bluetooth internal constructor(
 
     /** 当前是否有会话在跑（上层诊断用）。 */
     internal val activeRegistration: Long? get() = rfcomm.session.get()?.registration
+    internal val activeEndpointSource get() = rfcomm.session.get()?.endpointSource
     internal val endedRegistration: Long? get() = synchronized(this) {
         previousSession?.takeIf { it.endedByIo && rfcomm.session.get() == null }?.registration
     }
@@ -1020,6 +1021,9 @@ class Iap2Bluetooth internal constructor(
         }.onFailure { log("BT-C: 配对状态监听不可用，继续定时检查 ${bluetoothError(it)}") }.isSuccess
         try {
             dialOutbound(worker)
+        } catch (_: InterruptedException) {
+            // stop() interrupts this dedicated thread, including waits in the Bluetooth stack.
+            Thread.currentThread().interrupt()
         } finally {
             if (registered) runCatching { appContext.unregisterReceiver(bondReceiver) }
         }
@@ -1085,6 +1089,7 @@ class Iap2Bluetooth internal constructor(
             }
             var connected: RfcommTransport<BluetoothSocket>? = null
             for (device in candidates) {
+                val beforeAdmission = sessionStartCount
                 if (!running || generation.get() != myGeneration) return
                 if (!sessions.allowsOutbound(ticket) || isSessionActive) break
                 // SDP 等待期间目标可能由 ACL 广播锁定；旧候选不能继续拨号。
@@ -1100,22 +1105,18 @@ class Iap2Bluetooth internal constructor(
                 val evidence = io.github.hypercar.session.PairingEvidence.read(appContext.filesDir, device.address)
                 if (!selection.isCurrent(outboundCarSelection())) break
                 if (profile.dropProfilesBeforeIap2 && evidence.mayDropProfiles) {
-                    // 注意：BtProfiles.disconnect 内部会打「自己断开」归因标记——断开
-                    // 配置文件（个别 ROM 退到设备级断开）会让系统广播 ACL 断开，接收器
-                    // 靠那个标记认出「这是我们干的」，不按「下车」拆会话。
-                    val dropped = BtProfiles.disconnect(appContext, device)
-                    if (dropped.isNotEmpty()) {
-                        val now = SystemClock.uptimeMillis()
-                        if (now - lastProfileLogAt > PROFILE_LOG_THROTTLE_MILLIS) {
-                            lastProfileLogAt = now
-                            val left = BtProfiles.stillConnected(appContext, device.address)
-                            val name = safeName(device) ?: device.address
-                            log(
-                                "BT-C: $name 蓝牙已连接（${dropped.joinToString("/")}）——已断开" +
-                                    if (left.isEmpty()) "" else "（仍有 ${left.joinToString("/")} 在线）",
-                            )
-                        }
-                    }
+                    val mayDial = sessions.prepareOutboundProfiles(
+                        ticket,
+                        current = {
+                            running && acceptWorker === worker && !isSessionActive &&
+                                sessionStartCount == beforeAdmission && selection.isCurrent(outboundCarSelection())
+                        },
+                        preserveAudio = {
+                            profile.preserveAudioAfterRfcomm && io.github.hypercar.session.HyperCarRepo.preserveHcp3Audio(device.address)
+                        },
+                    ) { allowed -> disconnectAudioBeforeDial(device, allowed) }
+                    if (Thread.currentThread().isInterrupted) return
+                    if (!mayDial) break
                 } else if (!profileDropSkippedLogged) {
                     profileDropSkippedLogged = true
                     log("BT-C: 保留 HFP/A2DP：档案允许断开=${profile.dropProfilesBeforeIap2} 身份=${evidence.identityPresent} 本车凭证=${evidence.receiverCredentialPresent}；首配/未知状态不主动断配置文件")
@@ -1129,6 +1130,23 @@ class Iap2Bluetooth internal constructor(
             if (connected != null) runSession(connected, "BT-C", ticket, socketWorker = worker, outboundSelection = selection)
             if (!worker.awaitOutboundRetry(RETRY_DELAY_MILLIS)) return
         }
+    }
+
+    // BtProfiles marks self-induced ACL losses and rechecks ownership before each profile drop.
+    @SuppressLint("MissingPermission")
+    private fun disconnectAudioBeforeDial(device: BluetoothDevice, allowed: () -> Boolean) {
+        val dropped = BtProfiles.disconnect(appContext, device, allowed)
+        if (dropped.isEmpty() || !allowed()) return
+        val now = SystemClock.uptimeMillis()
+        if (now - lastProfileLogAt <= PROFILE_LOG_THROTTLE_MILLIS) return
+        val left = BtProfiles.stillConnected(appContext, device.address)
+        if (!allowed()) return
+        lastProfileLogAt = now
+        val name = safeName(device) ?: device.address
+        log(
+            "BT-C: $name 蓝牙已连接（${dropped.joinToString("/")}）——已断开" +
+                if (left.isEmpty()) "" else "（仍有 ${left.joinToString("/")} 在线）",
+        )
     }
 
     /**
@@ -1247,7 +1265,8 @@ class Iap2Bluetooth internal constructor(
     @SuppressLint("MissingPermission")
     private fun tryConnect(device: BluetoothDevice, ticket: Long, worker: AcceptWorker,
                            selection: RfcommCarSelection): RfcommTransport<BluetoothSocket>? {
-        fun current() = running && acceptWorker === worker && selection.isCurrent(outboundCarSelection())
+        fun current() = !Thread.currentThread().isInterrupted && running && acceptWorker === worker &&
+            selection.isCurrent(outboundCarSelection())
         fun mayDial() = current() && sessions.allowsOutbound(ticket) && !isSessionActive && canStartSession()
         if (!mayDial()) return null
         val socket =
@@ -1362,7 +1381,12 @@ class Iap2Bluetooth internal constructor(
             }
             previousSession?.revokeEndpointPublication()
             previousSession = transport
-            sessionOwner.set(transport)
+            if (profile.preserveAudioAfterRfcomm) {
+                BtProfiles.dropGate.admit {
+                    sessionOwner.set(transport)
+                    io.github.hypercar.bluetooth.CarProfileGuard.cancelPendingDrops()
+                }
+            } else sessionOwner.set(transport)
             socketWorker?.lastWorkerAt = SystemClock.elapsedRealtime()
             activeCaffSocket = if (probeAdmission != null) transport else null
             activeCaffAttempt = caffAttempt
@@ -1410,6 +1434,10 @@ class Iap2Bluetooth internal constructor(
             val detectGuard = initialDetectAllowed?.takeIf { firstPairTarget != null }
                 ?.let { stillSelected -> { ownsSession() && stillSelected() } }
             sessionLog(handshakeBeginLine(tag, targetProvider() ?: "自动", evidence.identityPresent, evidence.receiverCredentialPresent))
+            if (profile.id == HeadUnitProfiles.AUDI_HCP3_ID) {
+                sessionLog("HCP3: trial=${profile.hcp3Trial} EA=${profile.openEaSessions} " +
+                    "keepAudio=${profile.preserveAudioAfterRfcomm} auto4300=${profile.allowAvailabilityFallback}")
+            }
             val deviceName = io.github.hypercar.bluetooth.LocalDeviceName.snapshot()
             val service = if (probeAdmission != null || tag == "BT-C") "…caff" else "…cafe"
             sessionLog("ROLE: iAP2 Device/iPhone，SDP=$service，deviceName=$deviceName，保留无线可用性/传输身份声明")
@@ -1434,6 +1462,7 @@ class Iap2Bluetooth internal constructor(
                     bluetoothMac = phoneIdentity.address,
                     nowPlayingProvider = Iap2NowPlayingSource::metadataSnapshot,
                     nowPlayingArtworkProvider = Iap2NowPlayingSource::snapshot,
+                    mediaOutput = openedChannel.mediaOutput,
                     onSeek = { position, track, current ->
                         io.github.hypercar.session.HyperCarRepo.onCarMediaSeek(position, track) { ownsSession() && current() }
                     },
@@ -1467,6 +1496,10 @@ class Iap2Bluetooth internal constructor(
                     context = appContext,
                     receiverAddress = receiverAddress,
                     receiverBluetoothName = receiverName,
+                    activationObserved = {
+                        sessionOwner.get() !== transport || transport.localStopRequested || workerEndpoints.hasCurrentEndpoint ||
+                            io.github.hypercar.session.HyperCarRepo.hasCarPlayActivation()
+                    },
                     wifiHistory = wifiHistory.forReceiver(receiverAddress),
                     pairedReceiver = evidence.identityPresent && evidence.receiverCredentialPresent,
                     bondedBmwInbound = inboundAt != null &&
@@ -1581,16 +1614,23 @@ private class RfcommLinkChannel(
     private val openedAt = SystemClock.elapsedRealtime()
     private var socketReadBytes = 0L
     private var socketWriteBytes = 0L
-    private val files = java.util.concurrent.ArrayBlockingQueue<ByteArray>(64)
+    private val files = java.util.concurrent.ArrayBlockingQueue<Iap2LinkEngine.Event.FileTransfer>(64)
+    val mediaOutput = RfcommMediaOutput(engine, lock, ::workerCanSendLocked,
+        Iap2NowPlayingSource::liveTrack, Iap2NowPlayingSource::liveStatus)
     private val controls = LinkedBlockingQueue<ByteArray?>()
     private var readyLatch = CountDownLatch(1)
     @Volatile private var workerGeneration: Long? = null
     // Endpoint commits can hold the application inbox lock. Keep that lock order
     // independent of the RFCOMM engine lock used by Android socket I/O.
-    private var endpointSource = transport.endpointGeneration()
+    private val endpointSource get() = transport.endpointSource
 
     @Volatile override var linkGeneration = 0L
         private set
+    @Volatile override var peerDataFrames = 0L
+        private set
+    override val idlePeerDataFrames: Long? get() = synchronized(lock) {
+        peerDataFrames.takeIf { controls.isEmpty() }
+    }
 
     @Volatile
     private var terminated = false
@@ -1615,10 +1655,9 @@ private class RfcommLinkChannel(
         engine.mfiLog = log
         if (lincolnBootstrap) engine.rfcommBootstrapLog = { line -> log("$line link_generation=$linkGeneration") }
         engine.onLinkRestart = { trigger ->
-            endpointSource.retire()
+            transport.restartEndpointSource()
             linkGeneration++
             transport.discardPendingMfiFailure()
-            endpointSource = transport.endpointGeneration()
             log("LINK: $trigger restart; retain RFCOMM, clear old control queue and sequence/window state")
             readyLatch.countDown()
             readyLatch = CountDownLatch(1)
@@ -1644,6 +1683,7 @@ private class RfcommLinkChannel(
             )
         }
         engine.onFrameReceived = { control, sequence, ack, sessionId, size ->
+            if (sessionId != 0 && size > 0) peerDataFrames++
             if (rxFrameLogs < FRAME_LOG_LIMIT) {
                 rxFrameLogs++
                 log("LINK rx: ctl=0x${"%02x".format(control)} seq=$sequence ack=$ack session=$sessionId len=$size")
@@ -1703,16 +1743,12 @@ private class RfcommLinkChannel(
         engine.peerSynchronization?.sessions?.firstOrNull { it.kind == 0 }?.version
     }
 
-    override val supportsFileTransfer: Boolean get() = synchronized(lock) { engine.fileTransferSession != null }
+    override val fileTransferVersion: Int? get() = synchronized(lock) { engine.fileTransferVersion }
     override val canQueueMedia: Boolean get() = synchronized(lock) {
         workerCanSendLocked() && engine.queuedControlPackets < 4 && engine.outstandingPackets < 8
     }
-    override fun recvFileTransfer(): ByteArray? = synchronized(lock) {
+    override fun recvFileTransfer(): Iap2LinkEngine.Event.FileTransfer? = synchronized(lock) {
         if (workerCanSendLocked()) files.poll() else null
-    }
-    override fun sendFileTransfer(bytes: ByteArray): Boolean = synchronized(lock) {
-        if (!workerCanSendLocked()) return@synchronized false
-        engine.sendFileTransfer(bytes, nowMillis()).also { drainOutputLocked() }
     }
 
     override fun sendControl(
@@ -1752,7 +1788,8 @@ private class RfcommLinkChannel(
         if (!workerCanSendLocked()) return@synchronized
         engine.discardUnstartedBulkControl(discardHud = discardUnstartedHud)
         engine.flushBulkControl(nowMillis(), 8, allowBulkStart = controls.isEmpty(), allowHudStart = allowHudStart,
-            isRfcommStopPending = isStatusStopPending)
+            isRfcommStopPending = { id -> isStatusStopPending(id) ||
+                id == Iap2MessageIds.STOP_NOW_PLAYING_UPDATES && files.isNotEmpty() })
         drainOutputLocked()
     }
 
@@ -1880,7 +1917,7 @@ private class RfcommLinkChannel(
 
                 is Iap2LinkEngine.Event.FileTransfer -> {
                     // Optional artwork cannot occupy the control queue or block the reader.
-                    files.offer(event.bytes)
+                    files.offer(event)
                 }
                 is Iap2LinkEngine.Event.Dead -> {
                     finishLocked(IOException(event.reason ?: "link died"))

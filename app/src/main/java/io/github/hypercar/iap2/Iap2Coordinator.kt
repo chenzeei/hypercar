@@ -54,6 +54,8 @@ data class CarPlayEndpoint(
     val partialWirelessApReport: Boolean = false,
     /** The hotspot credentials in this report were received on Bluetooth in 0x5703. */
     val legacyWifiConfiguration: Boolean = false,
+    /** A matching 0x4301 may carry 0x5703 evidence for pairing, never for legacy discovery. */
+    val matchesLive5703: Boolean = false,
 ) {
     val verifiedAirplayNetworkHandle: Long? get() = airplayRouteBinding?.networkHandle
     internal fun matchesHotspotRequest(next: CarPlayEndpoint, associated: Boolean = false): Boolean =
@@ -201,6 +203,7 @@ class Iap2Coordinator(
 
     val isRunning: Boolean get() = bluetooth?.isRunning == true
     internal val activeRegistration: Long? get() = bluetooth?.activeRegistration
+    internal val activeEndpointSource get() = bluetooth?.activeEndpointSource
     internal val endedRegistration: Long? get() = bluetooth?.endedRegistration
     val activePeerAddress: String? get() = bluetooth?.activePeerAddress
     val isSessionActive: Boolean get() = bluetooth?.isSessionActive == true
