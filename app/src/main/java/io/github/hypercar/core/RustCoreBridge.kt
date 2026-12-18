@@ -209,8 +209,14 @@ object RustCoreBridge {
     /** Capture the native engine generation; zero means no input receiver. */
     external fun nativeVoiceKeyToken(): Long
     external fun nativeCancelMicrophone(token: Long): Boolean
+    external fun nativeToggleSelfVoice(owner: Long): Boolean
+    external fun nativeStartVoiceAudio(owner: Long, rate: Int, channels: Int): Boolean
+    external fun nativePushVoiceAudioPcm(owner: Long, pcm: ShortArray, rate: Int, channels: Int): Boolean
+    external fun nativeStopVoiceAudio(owner: Long): Boolean
     /** iAP2 voice edges share the AirPlay requestSiri/HID state machine. */
     external fun nativeSendVoiceKey(token: Long, action: Int, wifiIap2: Boolean): Boolean
+    /** CarWith-only phone control fallback (e.g. BMW ID8.5 iAP2 AcceptCall/EndCall). */
+    external fun nativeSendPhoneKey(token: Long, usage: Int): Boolean
 
     external fun nativeStop()
     /** 主动退出：有界等待 TEARDOWN 和旧引擎资源释放，不用于网络丢失或蓝牙交接。 */
