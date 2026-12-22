@@ -35,6 +35,12 @@ internal class ReceiverPauseTarget<P, K>(val player: P, val token: K, val genera
         token == selected && this.generation == generation && this.switchRevision == switchRevision
 }
 
+internal class VoiceMusicResume(private val paused: CarMediaKeys.Receipt, private val command: Long) {
+    fun matches(current: CarMediaKeys.Receipt, latestCommand: Long) =
+        command == latestCommand && paused.engine == current.engine &&
+            paused.matches(current.generation, current.selection)
+}
+
 private fun MediaController.isPlayingPhoneMusic(context: Context, preferred: String?): Boolean =
     playbackState?.state == PlaybackState.STATE_PLAYING && isLocalMusic(context, preferred)
 
@@ -50,6 +56,9 @@ private fun MediaController.isLocalMusic(context: Context?, preferred: String?):
 internal fun <T : Any, K> shortVideoPauseTargets(
     active: List<T>, selected: T?, tokenOf: (T) -> K, isActiveMusic: (T) -> Boolean,
 ): List<T> = (active + listOfNotNull(selected)).distinctBy(tokenOf).filter(isActiveMusic)
+
+internal fun supersedesMusicResume(selected: String, pending: String?, autoPlayPending: Boolean) =
+    autoPlayPending || pending != null && pending != selected
 
 internal fun canPausePlayback(state: Int?) = state == PlaybackState.STATE_PLAYING ||
     state == PlaybackState.STATE_BUFFERING || state == PlaybackState.STATE_CONNECTING
@@ -135,37 +144,94 @@ data class MediaPlaybackDetails(
     val trackRevision: Long = 0,
 )
 
+/** Keep all outstanding pause requests across A → B → C, including when B has no session yet. */
+internal class BrowserMusicScope<K : Any>(
+    val owner: Any, var savedPreference: String?, val savedManualPause: Boolean,
+) {
+    var chosen: String? = null
+        private set
+    var pausing: Map<K, String> = emptyMap()
+        private set
+
+    fun select(target: String, previous: K?, previousPackage: String?) {
+        chosen = target
+        val pending = pausing.filterValues { it != target }.toMutableMap()
+        if (previous != null && previousPackage != null && previousPackage != target) {
+            pending[previous] = previousPackage
+        }
+        pausing = pending
+    }
+
+    fun confirmed(active: Set<K>) {
+        if (pausing.isNotEmpty()) pausing = pausing.filterKeys { it in active }
+    }
+}
+
+/** An explicit browser pick must not fall back to the paused player while the new app starts. */
+internal fun <T> browserMusicPlayer(
+    players: List<T>, pending: String?, current: String?, preferred: String?,
+    packageOf: (T) -> String, playing: (T) -> Boolean, titled: (T) -> Boolean,
+): T? {
+    if (pending != null) {
+        val matches = players.filter { packageOf(it) == pending }
+        return matches.firstOrNull(playing) ?: matches.firstOrNull()
+    }
+    return players.firstOrNull(playing)
+        ?: players.firstOrNull { packageOf(it) == current }
+        ?: players.firstOrNull { packageOf(it) == preferred }
+        ?: if (preferred == null && current == null) players.firstOrNull(titled) else null
+}
+
+internal fun observeMediaSessions(carListening: Boolean, browserActive: Boolean) =
+    carListening || browserActive
+
+internal fun useMusicSessionFallback(source: String?, access: Boolean, attached: Boolean) =
+    source == "car_ui" && access && !attached
+
+internal fun musicSessionPreference(handoff: Boolean, current: String?, chosen: String?,
+    default: String, saved: String?): String? =
+    if (handoff) current else chosen ?: default.takeIf { it.isNotBlank() } ?: saved
+
+internal data class MusicDockClick(val attempt: Long, val engine: Long, val at: Long) {
+    fun ageMs(currentAttempt: Long, currentEngine: Long, now: Long): Long? =
+        (now - at).takeIf { attempt == currentAttempt && engine == currentEngine && it in 0L..10_000L }
+}
+
 class MusicNotificationListener : NotificationListenerService() {
     override fun onListenerConnected() {
         super.onListenerConnected()
         connected = this
         lastDisconnectedSyncDiag = null
-        if (shouldListen()) {
+        if (observeMusic()) {
             MusicBridge.attach(this)
-            replayNavigation()
+            if (shouldListen()) replayNavigation()
         }
         else pauseListening()
     }
 
     override fun onNotificationPosted(notification: android.service.notification.StatusBarNotification?) {
-        if (connected !== this || !shouldListen()) return
+        if (connected !== this || !observeMusic()) return
         ensureAttached()
         notification?.let {
+            if (!MusicBridge.onLyricNotification(this, it, removed = false))
+                MusicBridge.onNotificationChanged(it.packageName)
+            if (!shouldListen()) return
             if (it.packageName == WechatCalls.PACKAGE) refreshWechatCall()
             if (it.notification.category == android.app.Notification.CATEGORY_CALL ||
                 runCatching { DialerCallNotification.isCallStyle(it.notification) }.getOrDefault(false) ||
                 it.key == dialerCall.value?.popup?.id) refreshDialerCall()
-            if (!MusicBridge.onLyricNotification(this, it, removed = false))
-                MusicBridge.onNotificationChanged(it.packageName)
             io.github.hypercar.navigation.AmapNavigation.posted(it)
             io.github.hypercar.navigation.GoogleNavigation.posted(this, it)
         }
     }
 
     override fun onNotificationRemoved(notification: android.service.notification.StatusBarNotification?) {
-        if (connected !== this || !shouldListen()) return
+        if (connected !== this || !observeMusic()) return
         ensureAttached()
         notification?.let {
+            MusicBridge.onLyricNotification(this, it, removed = true)
+            MusicBridge.onNotificationChanged(it.packageName)
+            if (!shouldListen()) return
             if (it.packageName == WechatCalls.PACKAGE) {
                 // Invalidate the displayed posting even if the replacement reused its key and timestamp.
                 val old = WechatCalls.notice.value?.popup
@@ -173,8 +239,6 @@ class MusicNotificationListener : NotificationListenerService() {
                 refreshWechatCall()
             }
             if (it.key == dialerCall.value?.popup?.id) refreshDialerCall()
-            MusicBridge.onLyricNotification(this, it, removed = true)
-            MusicBridge.onNotificationChanged(it.packageName)
             io.github.hypercar.navigation.AmapNavigation.removed(it)
             io.github.hypercar.navigation.GoogleNavigation.removed(it)
         }
@@ -217,19 +281,19 @@ class MusicNotificationListener : NotificationListenerService() {
     }
 
     override fun dump(fd: java.io.FileDescriptor, writer: java.io.PrintWriter, args: Array<out String>) {
-        writer.println("listenerConnected=${connected === this} observing=${shouldListen()}")
+        writer.println("listenerConnected=${connected === this} observing=${observeMusic()}")
         writer.println(MusicBridge.diagnostics())
     }
 
     override fun onDestroy() {
         disconnectNavigation()
-        if (MusicBridge.isAttachedTo(this)) MusicBridge.detach()
+        MusicBridge.listenerLost(this)
         super.onDestroy()
     }
 
     override fun onListenerDisconnected() {
         disconnectNavigation()
-        if (MusicBridge.isAttachedTo(this)) MusicBridge.detach()
+        MusicBridge.listenerLost(this)
         super.onListenerDisconnected()
     }
 
@@ -300,9 +364,14 @@ class MusicNotificationListener : NotificationListenerService() {
         private fun shouldListen() = HyperCarRepo.automaticConnectionAllowed ||
             HyperCarRepo.hasCurrentSession
 
+        // Browser projection owns only the media subscription. Keep calls, navigation
+        // and CarPlay audio ownership on their existing gate.
+        private fun observeMusic() = observeMediaSessions(shouldListen(), CarUiCaster.browserMusicActive)
+
         private fun pauseListening() {
             WechatCalls.publish(null)
             publishDialerCall(null)
+            MusicBridge.stopFallback()
             val listener = connected ?: return
             if (MusicBridge.isAttachedTo(listener)) {
                 MusicBridge.detach("连接监听已暂停")
@@ -324,15 +393,16 @@ class MusicNotificationListener : NotificationListenerService() {
                             android.content.pm.PackageManager.DONT_KILL_APP)
                     }
                 }.onFailure { HyperCarRepo.log("MUSIC: 恢复监听组件失败 ${it.message}") }
-                if (!shouldListen()) {
+                if (!observeMusic()) {
                     lastDisconnectedSyncDiag = null
                     pauseListening()
                 } else if (connected != null) {
                     lastDisconnectedSyncDiag = null
                     connected?.ensureAttached()
-                    connected?.replayNavigation()
+                    if (shouldListen()) connected?.replayNavigation()
                 } else {
                     val access = MusicBridge.hasAccess(app)
+                    MusicBridge.syncFallback(app, access)
                     val now = SystemClock.elapsedRealtime()
                     if (access) {
                         val rebindResult = runCatching { requestRebind(component) }
@@ -377,8 +447,8 @@ object MusicBridge {
     // Connecting enables LYRICS_WHOLE on the existing session. Never select a
     // browser-provided player or subscribe to the user's library.
     internal fun watchNeteaseLyrics(session: Long): () -> Unit {
-        val context = service?.applicationContext
-        if (context == null || !carConnected || !CarUiCaster.running || session != sessionGeneration ||
+        val context = sessionContext?.applicationContext
+        if (context == null || !musicDisplayConnected || !CarUiCaster.running || session != sessionGeneration ||
             controller?.packageName != NETEASE_PACKAGE) return {}
         closeNeteaseBrowser()
         val browser = runCatching {
@@ -409,7 +479,11 @@ object MusicBridge {
         }
     }
 
-    private var service: NotificationListenerService? = null
+    // An authorized MediaSession query only needs the component name. The
+    // listener itself is still required for notification contents and actions.
+    private var sessionContext: Context? = null
+    private val service get() = sessionContext as? NotificationListenerService
+    @Volatile private var lastDockClick: MusicDockClick? = null
     private var controller: MediaController? = null
     // Main-thread snapshots. Rendering and the ticker never query a remote player.
     private data class SessionSnapshot(
@@ -420,6 +494,7 @@ object MusicBridge {
         val count: Int,
         val denied: Boolean = false,
         val queue: List<MediaPlaybackDiagnostics.QueueEntry>? = null,
+        val stillPausing: Set<MediaSession.Token> = emptySet(),
     )
     private var metadata: MediaMetadata? = null
     private var playback: PlaybackState? = null
@@ -440,7 +515,7 @@ object MusicBridge {
     @Volatile private var observedPlaying: ReceiverPauseTarget<MediaController, android.media.session.MediaSession.Token>? = null
 
     private fun recordAudioListener(event: String, force: Boolean = false) {
-        val playing = controller?.takeIf { service != null && callbackRegistered && !permissionDenied &&
+        val playing = controller?.takeIf { sessionContext != null && callbackRegistered && !permissionDenied &&
             playback?.state == PlaybackState.STATE_PLAYING }
         val revision = packageSwitchRevision.get()
         val previous = observedPlaying
@@ -448,7 +523,7 @@ object MusicBridge {
         else if (previous?.player !== playing || previous.switchRevision != revision) {
             observedPlaying = ReceiverPauseTarget(playing, playing.sessionToken, sessionGeneration, revision)
         }
-        val snapshot = "listener=${service != null} callback=$callbackRegistered target=${controller?.packageName ?: "none"} state=${playback?.state} denied=$permissionDenied generation=$sessionGeneration"
+        val snapshot = "listener=${service != null} callback=$callbackRegistered target=${controller?.packageName ?: "none"} state=${playback?.state} denied=$permissionDenied generation=$sessionGeneration fallback=${sessionContext != null && service == null}"
         val changed = snapshot != audioListenerSnapshot
         audioListenerSnapshot = snapshot
         if (carConnected && (changed || force)) HyperCarRepo.log("AUDIO-PLAYER: $event $snapshot")
@@ -468,13 +543,19 @@ object MusicBridge {
     private var resumePackage: String? = null
     @Volatile private var playbackEngine = 0L
     private val carConnected get() = playbackEngine != 0L
+    private val musicDisplayConnected get() = carConnected || CarUiCaster.browserMusicActive
     private class ProjectionMediaDiagnostics(val attempt: Long, val engine: Long, val source: String) {
+        val startedNanos = System.nanoTime()
+        // The setting is immutable while connected. Keep preferences off the native HID reader.
+        val videoKeys = if (source == "car_ui" && io.github.hypercar.settings.SettingsStore.shortVideoKeys)
+            ShortVideoKeys.Queue() else null
+        val musicEdges = CarMediaKeys.SkipEdges<Boolean>()
         val playback = MediaPlaybackDiagnostics()
         val admission = MediaPlaybackDiagnostics.ReportAdmission()
         var reported: ReportedPlayback? = null
     }
     private data class ReportedPlayback(val player: MediaPlaybackDiagnostics.Player, val state: PlaybackState)
-    private var projectionMediaDiagnostics: ProjectionMediaDiagnostics? = null
+    @Volatile private var projectionMediaDiagnostics: ProjectionMediaDiagnostics? = null
     private val progressTicker = object : Runnable {
         override fun run() {
             val projection = projectionMediaDiagnostics ?: return
@@ -485,22 +566,47 @@ object MusicBridge {
     private var carAudioReady = false
     private var playbackPrefs: android.content.SharedPreferences? = null
     private var manualPauseRequested = false
-    /** 用户在音乐卡片里选定的 App；有它的会话时优先显示它，而不是按“正在播放”抢焦点。 */
+    @Volatile private var browserScope: BrowserMusicScope<MediaSession.Token>? = null
+
+    // Called on main while the exclusive browser lease is held. Invalidate the old
+    // listener and all art/session requests before another projection can attach.
+    internal fun beginBrowser(owner: Any) {
+        check(browserScope == null)
+        if (sessionContext != null) detach("切换至浏览器投屏")
+        browserScope = BrowserMusicScope(owner, preferredPackage, manualPauseRequested)
+    }
+
+    internal fun endBrowser(owner: Any) {
+        val scope = browserScope?.takeIf { it.owner === owner } ?: return
+        detach("浏览器投屏已结束")
+        preferredPackage = scope.savedPreference
+        manualPauseRequested = scope.savedManualPause
+        browserScope = null
+    }
+
+    /** 用户在音乐卡片里选定的 App。 */
     private val _preferredPlayer = MutableStateFlow<String?>(null)
     internal val preferredPlayer: StateFlow<String?> = _preferredPlayer
     private var preferredPackage: String?
         get() = _preferredPlayer.value
         set(value) { _preferredPlayer.value = value }
     private val packageSwitchRevision = java.util.concurrent.atomic.AtomicLong()
+    @Volatile private var playerChangedNs = Long.MIN_VALUE
+    private fun advanceSelection(): Long {
+        playerChangedNs = System.nanoTime()
+        return packageSwitchRevision.incrementAndGet()
+    }
+    private val playbackCommand = java.util.concurrent.atomic.AtomicLong()
     private var autoPlayPending = false
     private var autoPlayDeadline = 0L
-    private var receiverAudioTake: (() -> Boolean)? = null
+    @Volatile private var receiverAudioTake: (() -> Boolean)? = null
 
     /** A permanent receiver Take cancels pending connect autoplay, including a late audio-ready callback. */
     internal fun onReceiverAudioTake(context: Context, ticket: EngineCallbackGate.AudioTake, connected: () -> Boolean) {
         // Capture on receipt, before posting or querying Android. Never substitute a later session.
         val locked = observedPlaying
         val current = { ticket.isCurrent() && connected() }
+        if (current()) playbackCommand.incrementAndGet()
         onMusicThread(wait = false) {
             if (!current()) return@onMusicThread
             receiverAudioTake = current
@@ -557,7 +663,24 @@ object MusicBridge {
         }
     }
 
+    internal fun noteMusicDockClick(action: String) {
+        val projection = projectionMediaDiagnostics?.takeIf { it.source == "car_ui" } ?: return
+        val click = MusicDockClick(projection.attempt, projection.engine, SystemClock.elapsedRealtime())
+        lastDockClick = click
+        HyperCarRepo.log("MUSIC-DOCK: click attempt=${click.attempt} engine=${click.engine} bootMs=${click.at} action=$action $audioListenerSnapshot")
+    }
+
+    internal fun logRecentMusicClick(attempt: Long, engine: Long, terminal: String) {
+        val age = lastDockClick?.ageMs(attempt, engine, SystemClock.elapsedRealtime()) ?: return
+        HyperCarRepo.log("MUSIC-DOCK: terminal=$terminal attempt=$attempt engine=$engine sinceClickMs=$age $audioListenerSnapshot")
+    }
+
     fun onCarConnected(owner: Long, attempt: Long, source: String) = onMusicThread {
+        val newSession = projectionMediaDiagnostics?.let { it.engine == owner && it.attempt == attempt && it.source == source } != true
+        if (newSession) {
+            stopFallback()
+            lastDockClick = null
+        }
         if (playbackEngine != owner) {
             stopMediaHold()
             playbackEngine = owner
@@ -570,7 +693,7 @@ object MusicBridge {
             }
         }
         recordAudioListener("connected", force = true)
-        if (projectionMediaDiagnostics?.let { it.engine == owner && it.attempt == attempt && it.source == source } != true) {
+        if (newSession) {
             projectionMediaDiagnostics = ProjectionMediaDiagnostics(attempt, owner, source).also {
                 selectPlayerForDiagnostics(it)
             }
@@ -588,7 +711,7 @@ object MusicBridge {
 
     private fun selectedPlayerForDiagnostics(): MediaPlaybackDiagnostics.Player? {
         val music = _state.value
-        if (service == null || permissionDenied || controller == null || !music.available ||
+        if (sessionContext == null || permissionDenied || controller == null || !music.available ||
             music.mediaDetails.sessionRevision != sessionGeneration) return null
         return MediaPlaybackDiagnostics.Player(sessionGeneration, music.mediaDetails.trackRevision, music.playbackRun)
     }
@@ -644,15 +767,20 @@ object MusicBridge {
                     resumePackage = pkg
                     autoPlayDeadline = SystemClock.elapsedRealtime() + 15_000
                     val ctx = service
-                    if (ctx != null && controller?.packageName != pkg) selectPackage(ctx, pkg)
+                    if (ctx != null && controller?.packageName != pkg) {
+                        selectPackage(ctx, pkg, launchOnPhone = false, automatic = true)
+                    }
                     // **冷启动时把音乐 App 真的拉起来**（2026-10-31）：
                     // 之前只调 selectPackage()，它只是"选中偏好"，App 没在跑就没有 MediaSession，
                     // 于是 resumeAfterReconnect() 找不到会话、音乐卡片一直停在"连接你的音乐"。
                     // 这里主动启动默认音乐 App，再等它的会话出现（15s 超时）。
                     if (ctx != null && controller?.packageName != pkg) {
                         // 异步拉起（Shizuku exec 是挂起函数，不能占住音乐线程）
+                        val revision = packageSwitchRevision.get()
                         launchScope.launch {
-                            val r = runCatching { launchMusicApp(ctx, pkg) }.getOrElse { "err" }
+                            val r = runCatching {
+                                MusicApps.withLaunchLock(pkg) { launchMusicApp(ctx, pkg, revision) }
+                            }.getOrElse { "err" }
                             HyperCarRepo.log("MUSIC: 自动播放 → 拉起 $pkg（$r）")
                         }
                     }
@@ -699,7 +827,7 @@ object MusicBridge {
                 }
                 val r = runCatching {
                     io.github.hypercar.shizuku.ShizukuTools.exec(
-                        "am start -n ${comp.flattenToShortString()}", 8_000)
+                        "am start -W -n ${comp.flattenToShortString()}", 8_000)
                 }.getOrNull()
                 HyperCarRepo.log("MUSIC: 拉到手机屏幕 $pkg（${if (r?.ok == true) "ok" else r?.err?.take(60)}）")
             } else {
@@ -714,48 +842,78 @@ object MusicBridge {
         }
     }
 
-    private suspend fun launchMusicApp(ctx: android.content.Context, pkg: String): String {
+    private suspend fun packageRunning(ctx: Context, pkg: String): Boolean {
+        if (projectedSessions(ctx, pkg).orEmpty().any {
+                runCatching { canPausePlayback(it.playbackState?.state) }.getOrDefault(false)
+            }) return true
+        if (!ShizukuTools.isReady) return false
+        return runCatching {
+            MediaTaskWindow.snapshot().orEmpty().any { it.visible && it.belongsTo(pkg) }
+        }.getOrDefault(false)
+    }
+
+    private suspend fun launchMusicApp(ctx: Context, pkg: String, revision: Long): String {
+        fun current() = packageSwitchRevision.get() == revision && !MediaCardProjection.ownsPlayer(pkg)
+        if (!current()) return "cancelled"
+        if (packageRunning(ctx, pkg)) return "already-running"
+        if (!current()) return "cancelled"
         val intent = runCatching { ctx.packageManager.getLaunchIntentForPackage(pkg) }.getOrNull()
             ?: return "no-launch-intent"
         val comp = intent.component
         if (comp != null && io.github.hypercar.shizuku.ShizukuTools.isReady) {
             // ① 复用/新建一块不可见虚显（1080×1920：窗口越小播放器解码的封面越小、显得模糊）
-            val dId = ensureIdleDisplay()
+            val dId = ensureIdleDisplay(ctx)
+            if (!current()) return "cancelled"
             if (dId > 0) {
                 val r = runCatching {
                     io.github.hypercar.shizuku.ShizukuTools.exec(
-                        "am start -n ${comp.flattenToShortString()} --display $dId", 8_000)
+                        "am start -W -n ${comp.flattenToShortString()} --display $dId", 8_000, ::current)
                 }.getOrNull()
                 if (r != null && r.ok) return "display-$dId"
+                if (r == null || r.code < 0 || !current() || packageRunning(ctx, pkg)) return "display-start-unconfirmed"
                 HyperCarRepo.log("MUSIC: 虚显 $dId 启动失败（${r?.err?.take(80)}），回退普通启动")
             }
             // ② 虚显不可用 → 退回普通 am start（会短暂跳到前台）
             val r = runCatching {
                 io.github.hypercar.shizuku.ShizukuTools.exec(
-                    "am start -n ${comp.flattenToShortString()}", 8_000)
+                    "am start -W -n ${comp.flattenToShortString()}", 8_000, ::current)
             }.getOrNull()
             if (r != null && r.ok) return "am-start-ok(前台)"
+            if (r == null || r.code < 0 || !current() || packageRunning(ctx, pkg)) return "start-unconfirmed"
         }
+        if (!current()) return "cancelled"
         return runCatching {
             ctx.startActivity(intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
             "activity-ok(前台)"
         }.getOrElse { "fail:${it.javaClass.simpleName}" }
     }
 
-    private var idleDisplayId = -1
+    @Volatile private var idleDisplayId = -1
+    private const val IDLE_DISPLAY_NAME = "hypercar-music"
+
+    internal fun liveIdleDisplay(ctx: Context): Int {
+        val id = idleDisplayId
+        if (id <= 0) return -1
+        val display = ctx.getSystemService(android.hardware.display.DisplayManager::class.java)?.getDisplay(id)
+        return if (display?.isValid == true && display.name == IDLE_DISPLAY_NAME) id else -1
+    }
     private var idleReader: android.media.ImageReader? = null
 
     private const val MUSIC_DISPLAY_W = 1080
     private const val MUSIC_DISPLAY_H = 1920
 
-    private suspend fun ensureIdleDisplay(): Int {
-        if (idleDisplayId > 0) return idleDisplayId
+    private suspend fun ensureIdleDisplay(ctx: Context): Int {
+        val current = liveIdleDisplay(ctx)
+        if (current > 0) return current
+        idleDisplayId = -1
+        idleReader?.close()
+        idleReader = null
         val reader = runCatching {
             android.media.ImageReader.newInstance(MUSIC_DISPLAY_W, MUSIC_DISPLAY_H, android.graphics.PixelFormat.RGBA_8888, 2)
         }.getOrNull() ?: return -1
         val created = runCatching {
             io.github.hypercar.spike.SpikeShell.createDisplay(
-                reader.surface, MUSIC_DISPLAY_W, MUSIC_DISPLAY_H, 160, 0, "hypercar-music")
+                reader.surface, MUSIC_DISPLAY_W, MUSIC_DISPLAY_H, 160, 0, IDLE_DISPLAY_NAME)
         }.getOrNull().orEmpty()
         val id = Regex("id=(\\d+)").find(created)?.groupValues?.get(1)?.toIntOrNull() ?: -1
         if (id <= 0) {
@@ -770,6 +928,7 @@ object MusicBridge {
     }
 
     fun onCarDisconnected() = onMusicThread {
+        lastDockClick = null
         toggleEdges.reset()
         pendingResume = null
         main.removeCallbacks(lyricBoundary)
@@ -778,7 +937,7 @@ object MusicBridge {
         lyrics.clear()
         stopMediaHold()
         receiverAudioTake = null
-        packageSwitchRevision.incrementAndGet()
+        advanceSelection()
         if (!carConnected) return@onMusicThread
         playbackEngine = 0L
         projectionMediaDiagnostics = null
@@ -820,6 +979,7 @@ object MusicBridge {
             resumePackage = null
             playbackPrefs?.edit()?.remove("resume_package")?.apply()
         }
+        stopFallback()
     }
 
     private fun resumeAfterReconnect() {
@@ -847,7 +1007,7 @@ object MusicBridge {
 
     private fun registerPlayerCallback(player: MediaController) {
         unregisterPlayerCallback()
-        val context = service ?: return
+        val context = sessionContext ?: return
         val listener = sessionCallback(playbackEngine)
         callback = listener
         // Each registration gets its own Binder callback endpoint even when the token is reused.
@@ -954,6 +1114,7 @@ object MusicBridge {
         lyrics.clear()
         stopMediaHold()
         observedPlaying = null
+        playerChangedNs = System.nanoTime()
         sessionGeneration++
         snapshotEpoch.sessionChanged()
         unregisterPlayerCallback()
@@ -967,8 +1128,9 @@ object MusicBridge {
 
     private val ticker = object : Runnable {
         override fun run() {
+            if (sessionContext == null) return
             if (controller != null) publish()
-            if (CarUiCaster.running && SystemClock.elapsedRealtime() - lastRefreshAt >= 5_000) choose()
+            if ((CarUiCaster.running || service == null) && SystemClock.elapsedRealtime() - lastRefreshAt >= 5_000) choose()
             resumeAfterReconnect()
             main.postDelayed(this, 1_000)
         }
@@ -989,10 +1151,18 @@ object MusicBridge {
         }
     }
 
-    /** 音乐卡片左上角切换 App：记住选择并把目标 App 拉到手机前台（车机只显示媒体卡片）。 */
-    fun selectPackage(context: Context, packageName: String, launchOnPhone: Boolean = true, closePrevious: Boolean = true) {
+    fun selectPackage(context: Context, packageName: String, launchOnPhone: Boolean = true, automatic: Boolean = false) {
         if (packageName.isBlank()) return
-        val switchRevision = packageSwitchRevision.incrementAndGet()
+        val browser = browserScope
+        if (browser != null && Looper.myLooper() != main.looper) {
+            main.post {
+                if (browserScope === browser) selectPackage(context, packageName, launchOnPhone, automatic)
+            }
+            return
+        }
+        val switchRevision = advanceSelection()
+        if (!automatic && (sessionContext != null && service == null ||
+                supersedesMusicResume(packageName, resumePackage, autoPlayPending))) cancelAutoPlay()
         val previous = controller
         if (previous != null && previous.packageName != packageName) {
             val previousState = runCatching { previous.playbackState?.state }.getOrNull() ?: playback?.state
@@ -1001,71 +1171,98 @@ object MusicBridge {
                     HyperCarRepo.log("MUSIC: 已请求暂停上一个播放器 ${previous.packageName} state=$previousState")
                 }
             }
-            if (closePrevious) closePackage(previous.packageName, switchRevision)
         }
         preferredPackage = packageName
-        val prefs = playbackPrefs
-            ?: context.getSharedPreferences("car_playback", Context.MODE_PRIVATE)
-        prefs.edit().putString("preferred_package", packageName).apply()
-        val intent = if (launchOnPhone) context.packageManager.getLaunchIntentForPackage(packageName) else null
-        val component = intent?.component
-        if (component != null && ShizukuTools.isReady) {
-            // 走 shell 拉起：MIUI 对后台 startActivity 会弹「是否允许启动」确认页，
-            // 车机上点一下切歌不该把手机前台让给系统确认框。
-            val cmd = "am start -n ${component.flattenToShortString()} --display 0"
-            launchScope.launch {
-                if (packageSwitchRevision.get() == switchRevision) {
-                    runCatching { ShizukuTools.exec(cmd, 4_000) { packageSwitchRevision.get() == switchRevision } }
-                }
+        if (browser != null) {
+            browser.select(packageName, previous?.sessionToken, previous?.packageName)
+            if (controller?.packageName != packageName) {
+                sessionQueries.invalidate()
+                clearController()
+                publish()
             }
-        } else if (intent != null) {
-            runCatching {
-                val options = android.app.ActivityOptions.makeBasic().setLaunchDisplayId(0)
-                context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), options.toBundle())
-            }.onFailure {
-                HyperCarRepo.log("MUSIC: 切换 ${packageName} 失败 ${it.message}")
+        } else {
+            val prefs = playbackPrefs ?: context.getSharedPreferences("car_playback", Context.MODE_PRIVATE)
+            prefs.edit().putString("preferred_package", packageName).apply()
+        }
+        val intent = if (launchOnPhone) context.packageManager.getLaunchIntentForPackage(packageName) else null
+        if (intent != null) {
+            val component = intent.component
+            launchScope.launch {
+                MusicApps.withLaunchLock(packageName) {
+                    fun current() = packageSwitchRevision.get() == switchRevision &&
+                        !MediaCardProjection.ownsPlayer(packageName)
+                    if (!current()) return@withLaunchLock
+                    if (packageRunning(context, packageName) || !current()) return@withLaunchLock
+                    if (component != null && ShizukuTools.isReady) {
+                        val cmd = "am start -W -n ${component.flattenToShortString()} --display 0"
+                        val result = runCatching { ShizukuTools.exec(cmd, 4_000, ::current) }
+                        if (current()) {
+                            HyperCarRepo.log("MUSIC: launch app=$packageName via=shell code=${result.getOrNull()?.code} error=${result.exceptionOrNull()?.javaClass?.simpleName}")
+                        }
+                    } else runCatching {
+                        val options = android.app.ActivityOptions.makeBasic().setLaunchDisplayId(0)
+                        if (current()) context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), options.toBundle())
+                    }.onFailure {
+                        HyperCarRepo.log("MUSIC: 切换 $packageName 失败 ${it.message}")
+                    }
+                }
             }
         }
         HyperCarRepo.log("MUSIC: 切换音乐 App -> $packageName")
-        main.post { choose() }
+        main.post { if (packageSwitchRevision.get() == switchRevision && browserScope === browser) choose() }
     }
 
     /** 设置里改默认音乐 App：只改偏好，不立即播放。 */
     fun setDefaultPackage(packageName: String) {
-        packageSwitchRevision.incrementAndGet()
+        advanceSelection()
         preferredPackage = packageName.takeIf { it.isNotBlank() }
+        browserScope?.savedPreference = preferredPackage
         playbackPrefs?.edit()?.putString("preferred_package", packageName)?.apply()
         main.post { choose() }
     }
 
-    /** Delayed cleanup belongs to one switch; A→B→A must not force-stop the new A. */
-    private fun closePackage(packageName: String, revision: Long) {
-        if (packageName.isBlank() || !ShizukuTools.isReady) return
-        launchScope.launch {
-            kotlinx.coroutines.delay(250)
-            if (packageSwitchRevision.get() != revision) return@launch
-            runCatching {
-                ShizukuTools.exec("am force-stop $packageName", 4_000) { packageSwitchRevision.get() == revision }
-            }
+    internal fun syncFallback(context: Context, access: Boolean) {
+        if (!useMusicSessionFallback(projectionMediaDiagnostics?.source, access, service != null || browserScope != null)) {
+            stopFallback()
+        } else if (sessionContext == null) {
+            bindSessions(context.applicationContext)
         }
     }
 
-    fun attach(service: NotificationListenerService) {
-        if (this.service === service) return
-        if (this.service != null) detach()
-        HyperCarRepo.log("MUSIC: 通知监听已接入（attach）")
-        this.service = service
-        playbackPrefs = service.getSharedPreferences("car_playback", Context.MODE_PRIVATE)
-        resumePackage = playbackPrefs?.getString("resume_package", null)
-        preferredPackage = CarUiSettings.defaultMusicPackage.takeIf { it.isNotBlank() }
-            ?: playbackPrefs?.getString("preferred_package", null)
+    internal fun listenerLost(listener: NotificationListenerService) {
+        if (service !== listener) return
+        if (useMusicSessionFallback(projectionMediaDiagnostics?.source, hasAccess(listener), browserScope != null)) {
+            bindSessions(listener.applicationContext)
+        } else detach()
+    }
+
+    internal fun stopFallback() {
+        if (sessionContext != null && service == null) detach("媒体会话查询已结束")
+    }
+
+    fun attach(service: NotificationListenerService) = bindSessions(service)
+
+    private fun bindSessions(context: Context) {
+        if (sessionContext === context) return
+        // A listener handoff replaces callbacks, not the user's current player
+        // or a pending launch. A disconnect still invalidates both.
+        val handoff = sessionContext != null && (service == null || context !is NotificationListenerService)
+        if (sessionContext != null) detach(handoff = handoff)
+        sessionContext = context
+        playbackPrefs = context.getSharedPreferences("car_playback", Context.MODE_PRIVATE)
+        val browser = browserScope
+        if (browser == null && !handoff) resumePackage = playbackPrefs?.getString("resume_package", null)
+        preferredPackage = musicSessionPreference(handoff, preferredPackage, browser?.chosen,
+            CarUiSettings.defaultMusicPackage, playbackPrefs?.getString("preferred_package", null))
         permissionDenied = false
         recordAudioListener("attached")
-        val msm = service.getSystemService(MediaSessionManager::class.java)
-        val component = ComponentName(service, MusicNotificationListener::class.java)
+        val msm = context.getSystemService(MediaSessionManager::class.java)
+        val component = ComponentName(context, MusicNotificationListener::class.java)
         if (sessionsListener == null && msm != null) {
-            val listener = MediaSessionManager.OnActiveSessionsChangedListener { list ->
-                choose(list)
+            val listener = object : MediaSessionManager.OnActiveSessionsChangedListener {
+                override fun onActiveSessionsChanged(list: List<MediaController>?) {
+                    if (sessionsListener === this) choose(list)
+                }
             }
             sessionsListener = listener
             runCatching {
@@ -1077,55 +1274,80 @@ object MusicBridge {
         choose()
         main.removeCallbacks(ticker)
         main.post(ticker)
-        HyperCarRepo.log("MUSIC: listener connected（access=${hasAccess(service)}）")
+        HyperCarRepo.log(if (service == null) "MUSIC: 通知监听未连接，启用已授权的 MediaSession 查询"
+            else "MUSIC: listener connected（access=${hasAccess(context)}）")
     }
 
-    fun detach(reason: String = "通知使用权已断开") {
-        packageSwitchRevision.incrementAndGet()
+    fun detach(reason: String = "通知使用权已断开", handoff: Boolean = false) {
+        if (!handoff) advanceSelection()
         MusicArtwork.clear()
         main.removeCallbacks(ticker)
         sessionQueries.invalidate()
         clearController()
-        val oldService = service
+        val oldService = sessionContext
         sessionsListener?.let { listener ->
             runCatching { oldService?.getSystemService(MediaSessionManager::class.java)
                 ?.removeOnActiveSessionsChangedListener(listener) }
         }
         sessionsListener = null
-        service = null
+        sessionContext = null
         recordAudioListener("detached")
         publishNowPlaying(NowPlaying(reason = reason))
         HyperCarRepo.log("MUSIC: listener disconnected")
     }
 
     private fun choose(provided: List<MediaController>? = null) {
-        val s = service ?: return
+        val s = sessionContext ?: return
+        val fallback = service == null
         lastRefreshAt = SystemClock.elapsedRealtime()
         val epoch = snapshotEpoch.capture()
         val selectionRevision = packageSwitchRevision.get()
         val preferred = preferredPackage
+        val browser = browserScope
+        val pending = browser?.pausing.orEmpty()
+        val current = controller?.packageName
         sessionQueries.submit({
+            if (fallback && !hasAccess(s)) {
+                return@submit SessionSnapshot(null, null, null, Rating.RATING_NONE, 0, denied = true)
+            }
             val msm = s.getSystemService(MediaSessionManager::class.java)
             var denied = false
-            val sessions = provided ?: runCatching {
+            val sessions = provided?.takeIf { browser == null } ?: runCatching {
                 msm?.getActiveSessions(ComponentName(s, MusicNotificationListener::class.java))
             }.getOrElse {
                 denied = it is SecurityException
                 HyperCarRepo.log("MUSIC: getActiveSessions 失败: ${it.javaClass.simpleName}: ${it.message}")
                 emptyList()
             }.orEmpty()
-            val players = sessions.filterNot { ShortVideoApps.isSupported(it.packageName) }
-            val target = players.firstOrNull { it.packageName == preferred }
-                ?: players.firstOrNull { it.playbackState?.state == PlaybackState.STATE_PLAYING && it.metadata != null }
-                ?: players.firstOrNull { session ->
-                    session.metadata?.let { musicTrackText(it::getString).title.isNotBlank() } == true
-                }
-                ?: players.firstOrNull()
+            val players = sessions.filter { player ->
+                !ShortVideoApps.isSupported(player.packageName) && (!fallback || player.packageName == preferred ||
+                    MusicApps.isKnownPlayer(player.packageName) || player.isLocalMusic(s, preferred))
+            }
+            fun titled(session: MediaController) =
+                session.metadata?.let { musicTrackText(it::getString).title.isNotBlank() } == true
+            val stillPausing = if (pending.isEmpty()) emptySet() else players.mapNotNull { player ->
+                player.sessionToken.takeIf { it in pending && canPausePlayback(player.playbackState?.state) }
+            }.toSet()
+            val target = if (browser != null) {
+                browserMusicPlayer(players, preferred.takeIf { stillPausing.isNotEmpty() }, current, preferred, { it.packageName },
+                    { it.isPlayingPhoneMusic(s, preferred) }, ::titled)
+            } else {
+                players.firstOrNull { it.packageName == preferred }
+                    ?: players.firstOrNull { it.playbackState?.state == PlaybackState.STATE_PLAYING && it.metadata != null }
+                    ?: players.firstOrNull(::titled)
+                    ?: players.firstOrNull()
+            }
             SessionSnapshot(target, target?.metadata, target?.playbackState,
                 target?.ratingType ?: Rating.RATING_NONE, sessions.size, denied,
-                runCatching { target?.queue?.map(::musicQueueEntry) }.getOrNull())
+                runCatching { target?.queue?.map(::musicQueueEntry) }.getOrNull(), stillPausing)
         }, { snapshot ->
-            if (service !== s || selectionRevision != packageSwitchRevision.get()) return@submit
+            if (sessionContext !== s || selectionRevision != packageSwitchRevision.get() ||
+                browser !== browserScope) return@submit
+            if (fallback && snapshot.denied) {
+                detach("媒体会话访问被拒绝，请检查通知使用权")
+                return@submit
+            }
+            if (!snapshot.denied) browser?.confirmed(snapshot.stillPausing)
             observedSelectionRevision = selectionRevision
             permissionDenied = snapshot.denied
             val target = snapshot.controller
@@ -1176,9 +1398,14 @@ object MusicBridge {
     }
 
     fun onNotificationChanged(packageName: String) {
+        val scope = browserScope
+        val revision = packageSwitchRevision.get()
         main.post {
+            if (scope !== browserScope || revision != packageSwitchRevision.get()) return@post
             if (controller?.packageName == packageName || controller == null) {
                 MusicArtwork.invalidate()
+                choose()
+            } else if (CarUiCaster.browserMusicActive && MusicApps.isKnownPlayer(packageName)) {
                 choose()
             }
         }
@@ -1219,13 +1446,13 @@ object MusicBridge {
 
     private fun refreshLyrics(next: NowPlaying) {
         // A whole track can be delivered just once, even while paused.
-        val readSession = if (next.retainSessionLyrics) carConnected else next.playing
+        val readSession = if (next.retainSessionLyrics) musicDisplayConnected else next.playing
         val lrc = if (CarUiCaster.running && readSession && LyricNotice.supports(next.packageName)) {
             metadata?.let { md -> runCatching { sessionLrc(md::getString) }.getOrNull() }
         } else null
-        val context = service?.applicationContext
+        val context = sessionContext?.applicationContext
         val timeline = if (qishuiViewer != null && next.packageName == QISHUI_PACKAGE &&
-            carConnected && CarUiCaster.running && context != null) {
+            musicDisplayConnected && CarUiCaster.running && context != null) {
             val song = QishuiTrack.from(next, metadata?.getString(MediaMetadata.METADATA_KEY_MEDIA_ID))
             qishui.select(song, next.playing, { QishuiShare.load(context, it) }) {
                 refreshLyrics(_state.value)
@@ -1255,7 +1482,7 @@ object MusicBridge {
         val md = metadata
         val ps = playback
         val pkg = c.packageName
-        val ctx = service
+        val ctx = sessionContext
         val label = runCatching {
             val ai = ctx!!.packageManager.getApplicationInfo(pkg, 0)
             ctx.packageManager.getApplicationLabel(ai).toString()
@@ -1322,13 +1549,17 @@ object MusicBridge {
         ))
     }
 
-    private fun cancelAutoPlay() {
+    private fun cancelAutoPlay(): Long {
+        val command = playbackCommand.incrementAndGet()
         pendingResume = null
         autoPlayPending = false
         autoPlayDeadline = 0L
+        // Browser controls must not erase the saved CarPlay resume request.
+        if (browserScope != null) return command
         // Explicit user playback controls supersede the saved automatic-resume request.
         resumePackage = null
         playbackPrefs?.edit()?.remove("resume_package")?.apply()
+        return command
     }
 
     fun pauseForShortVideo() = onMusicThread {
@@ -1355,7 +1586,7 @@ object MusicBridge {
         }
     }
 
-    private fun projectedSessions(context: Context, packageName: String): List<MediaController>? = runCatching {
+    internal fun projectedSessions(context: Context, packageName: String): List<MediaController>? = runCatching {
         context.getSystemService(MediaSessionManager::class.java)
             ?.getActiveSessions(ComponentName(context, MusicNotificationListener::class.java))
             ?.filter { it.packageName == packageName }
@@ -1401,6 +1632,24 @@ object MusicBridge {
             .onFailure { HyperCarRepo.log("AUDIO-PLAYER: claim source=$source failed=${it.javaClass.simpleName} $audioListenerSnapshot") }
     }
 
+    /** Only the player actually paused by this turn may be resumed. */
+    internal fun pauseForVoice(): (() -> Unit)? {
+        val target = observedPlaying ?: return null
+        val receipt = keyReceipt()
+        if (!receipt.matches(target.generation, target.switchRevision) || receiverAudioTake?.invoke() == true) return null
+        val resume = VoiceMusicResume(receipt, cancelAutoPlay())
+        if (observedPlaying !== target || !resume.matches(keyReceipt(), playbackCommand.get())) return null
+        target.player.transportControls.pause()
+        return {
+            if (resume.matches(keyReceipt(), playbackCommand.get()) &&
+                (receipt.engine == 0L || HyperCarRepo.requestPlaybackAudio(receipt.engine, automaticResume = true)) &&
+                resume.matches(keyReceipt(), playbackCommand.get())) {
+                manualPauseRequested = false
+                target.player.transportControls.play()
+            }
+        }
+    }
+
     fun play() {
         cancelAutoPlay()
         val c = controller ?: return
@@ -1434,7 +1683,33 @@ object MusicBridge {
     private var pendingResume: Runnable? = null
     private val toggleEdges = CarMediaKeys.ToggleEdges()
 
-    internal fun keyReceipt() = CarMediaKeys.Receipt(sessionGeneration, packageSwitchRevision.get(), SystemClock.elapsedRealtime(), playbackEngine)
+    internal fun iap2Receipt(usage: Int, context: Context, receivedNanos: Long): CarMediaKeys.Receipt? {
+        if (usage != 0xB5 && usage != 0xB6) return keyReceipt(usage, context)
+        val session = projectionMediaDiagnostics ?: return null
+        if (session.engine != playbackEngine) return null
+        fun targetSince() = maxOf(session.startedNanos, playerChangedNs,
+            if (session.videoKeys != null) ShortVideoKeys.panelChangedNs else Long.MIN_VALUE)
+        val time = CarMediaKeys.trackTimeMs(receivedNanos, targetSince(),
+            System.nanoTime(), SystemClock.elapsedRealtime()) ?: return null
+        return keyReceipt(usage, context, time).takeIf {
+            projectionMediaDiagnostics === session && receivedNanos >= targetSince()
+        }
+    }
+
+    internal fun keyReceipt(usage: Int = 0, context: Context? = null,
+                            timeMs: Long = SystemClock.elapsedRealtime()): CarMediaKeys.Receipt {
+        val receipt = CarMediaKeys.Receipt(sessionGeneration, packageSwitchRevision.get(),
+            timeMs, playbackEngine)
+        if (context == null || usage != 0xB5 && usage != 0xB6) return receipt
+        val session = projectionMediaDiagnostics ?: return receipt
+        val panel = ShortVideoKeys.target(usage, session.source, session.videoKeys != null) ?: return receipt
+        val request = ShortVideoKeys.Request(launchScope, session.videoKeys ?: return receipt, context, panel, usage == 0xB5,
+            session.attempt, receipt.timeMs) {
+            receipt.engine == playbackEngine && session === projectionMediaDiagnostics &&
+                receipt.matches(sessionGeneration, packageSwitchRevision.get())
+        }
+        return receipt.copy(video = request)
+    }
     private var mediaDiagnosticCount = 0
     private var mediaDiagnosticId = 0L
     private val mediaHold = CarMediaKeyHold()
@@ -1466,7 +1741,7 @@ object MusicBridge {
     }
 
     internal fun onCarMediaKey(context: Context, usage: Int, source: String = "airplay",
-                               receipt: CarMediaKeys.Receipt = keyReceipt(), current: () -> Boolean = { true }) {
+                               receipt: CarMediaKeys.Receipt = keyReceipt(usage, context), current: () -> Boolean = { true }) {
         val receivedTrack = io.github.hypercar.iap2.Iap2NowPlayingSource.liveTrack()
         val receivedCallEpoch = CarCallPopup.epoch()
         val receivedAt = receipt.timeMs
@@ -1587,6 +1862,25 @@ object MusicBridge {
                 if (trace) HyperCarRepo.log("MEDIA-KEY: drop=$diagnosticId reason=${if (!carConnected) "not-connected" else "unsupported-usage"}")
                 return@onMusicThread
             }
+            if (usage == 0xB5 || usage == 0xB6) {
+                val session = projectionMediaDiagnostics
+                val request = receipt.video
+                // Gateway skips belong exclusively to the native hard-key writer.
+                if (session == null || session.engine != playbackEngine ||
+                    io.github.hypercar.session.CarLifeSourcePolicy.nativeTrackKey(session.source, usage)) return@onMusicThread
+                if (request != null || session.source == "car_ui") {
+                    if (session.source != "car_ui" || receipt.engine != playbackEngine ||
+                        !receipt.matches(sessionGeneration, packageSwitchRevision.get()) ||
+                        SystemClock.elapsedRealtime() - receivedAt !in 0 until 1000) return@onMusicThread
+                    if (request != null) {
+                        if (session.videoKeys != null && request.grant != null) request.route(launchScope, receipt, source, current)
+                        return@onMusicThread
+                    }
+                    // A panel appeared after a normal music key was received.
+                    if ((session.videoKeys != null && ShortVideoKeys.panel != null) ||
+                        session.musicEdges.duplicate(usage, receipt, source, false)) return@onMusicThread
+                }
+            }
             dispatchConnectedKey(context, usage, source, diagnosticId, trace, receipt)
         }
     }
@@ -1646,7 +1940,7 @@ object MusicBridge {
     }
 
     internal fun seekFromLyrics(session: Long, track: Long, fraction: Float) = onMusicThread {
-        if (!carConnected || !CarUiCaster.running || session != sessionGeneration) return@onMusicThread
+        if (!musicDisplayConnected || !CarUiCaster.running || session != sessionGeneration) return@onMusicThread
         val position = _state.value.lyricSeekPosition(session, track, fraction) ?: return@onMusicThread
         runCatching { controller?.transportControls?.seekTo(position) }
     }

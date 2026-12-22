@@ -93,6 +93,7 @@
         <package android:name="com.miui.voiceassist" />
         <package android:name="moe.shizuku.privileged.api" />
         <package android:name="com.autonavi.minimap" />
+        <package android:name="com.autonavi.amapauto" />
         <package android:name="com.baidu.BaiduMap" />
         <package android:name="com.google.android.apps.maps" />
         <package android:name="com.tencent.qqmusic" />
@@ -194,6 +195,10 @@
             android:name=".autowake.HyperCarService"
             android:exported="false"
             android:foregroundServiceType="connectedDevice|mediaPlayback|microphone" />
+        <service
+            android:name=".webcast.BrowserProjectionService"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice" />
         <service
             android:name=".yadea.YadeaProjectionService"
             android:exported="false"

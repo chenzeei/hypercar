@@ -172,6 +172,7 @@ fun HomeScreen(
                         profileLabel = profileLabel,
                         badgeKey = badgeKey,
                     )
+                    CarLifeHelpCard(snapshot)
                     ReceiverPairingRecoveryCard(snapshot, onStop)
                     StatGrid(
                         snapshot = snapshot,
@@ -220,6 +221,7 @@ fun HomeScreen(
                     profileLabel = profileLabel,
                     badgeKey = badgeKey,
                 )
+                CarLifeHelpCard(snapshot)
                 ReceiverPairingRecoveryCard(snapshot, onStop)
                 // 四枚状态芯片改成 2×2：原来单行横滑，Shizuku 在窄屏上被挤出屏幕
                 StatGrid(
@@ -237,6 +239,21 @@ fun HomeScreen(
                 Spacer(modifier = Modifier.height(8.dp + LocalFloatingNavBarClearance.current))
             }
         }
+    }
+}
+
+@Composable
+private fun CarLifeHelpCard(snapshot: SessionSnapshot) {
+    val jovi = snapshot.showJoviHelp
+    if (!jovi && !snapshot.showCarLifeHelp) return
+    GlassPanel(modifier = Modifier.fillMaxWidth()) {
+        Text(stringResource(if (jovi) R.string.phone_jovi_waiting_desktop else R.string.phone_carlife_waiting_video),
+            style = MaterialTheme.typography.titleMedium,
+            color = AmberWarning)
+        Text(stringResource(if (jovi) R.string.phone_jovi_check_desktop else R.string.phone_carlife_wireless_instructions),
+            style = MaterialTheme.typography.bodySmall,
+            color = TextSecondary, modifier = Modifier.padding(vertical = 8.dp))
+        SystemCarLifeSettingsShortcut(enabled = true, showFallback = true, filled = false, showJoviGuide = true)
     }
 }
 
@@ -293,12 +310,7 @@ private fun PhoneVideoPerformance(source: String?, snapshot: SessionSnapshot, pr
     val liveTarget = live?.takeIf { peer != null && peer.equals(it.peer, ignoreCase = true) &&
         (!useRecent || snapshot.link is LinkState.Connected) }
     val receiver = liveTarget ?: if (source != null && peer != null) {
-        val profileKey = profile?.let { PairingEvidence.canvasKey(it, peer) }
-        val profileDisplay = PairingEvidence.cachedDisplay(profileKey, SettingsStore::carWithDisplay)
-        val recentDisplay = profileDisplay ?: if (useRecent) {
-            PairingEvidence.receiverKey(peer)?.let(SettingsStore::unambiguousReceiverDisplay)
-        } else null
-        recentDisplay?.takeIf { it.width >= 320 && it.height >= 240 }
+        SettingsStore.assessmentDisplay(profile, peer, useRecent)
             ?.let { VideoReceiverTarget(source, it.width, it.height, it.maxFps, peer, it.hevcAllowed) }
     } else null
     val sourceStatus = snapshot.videoSourceStatusFor(source, peer)
@@ -311,7 +323,11 @@ private fun PhoneVideoPerformance(source: String?, snapshot: SessionSnapshot, pr
             key(receiver, plan, preferred) {
                 produceState<VideoPerformance?>(initialValue = null) {
                     value = withContext(Dispatchers.IO) {
-                        runCatching { VideoHardwareCapabilities.estimatePerformance(receiver.source, plan, preferred) }.getOrNull()
+                        runCatching {
+                            val forceFill = io.github.hypercar.session.CarLifeSourcePolicy.isGateway(receiver.source) &&
+                                SettingsStore.projectionForceFill
+                            VideoHardwareCapabilities.forProjection(forceFill).estimatePerformance(receiver.source, plan, preferred)
+                        }.getOrNull()
                     }
                 }.value
             }

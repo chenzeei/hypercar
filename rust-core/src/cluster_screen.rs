@@ -10,12 +10,15 @@ use std::io;
 use std::{sync::{Arc, atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering}}, time::{Duration, Instant}};
 use tokio::sync::watch;
 use crate::receiver_ui::same_uuid;
+use crate::video_feedback::InstrumentTarget;
 
 pub(crate) const MAP_URL: &str = "maps:/car/instrumentcluster/map";
-const BMW_IC_URL: &str = "maps:/car/instrumentcluster";
+const INSTRUMENT_ROOT: &str = "maps:/car/instrumentcluster";
 
-pub(crate) fn bmw_instrument_urls() -> Value {
-    Value::array(vec![Value::str(BMW_IC_URL), Value::str(MAP_URL)])
+pub(crate) fn instrument_urls(root_first: bool) -> Value {
+    // Keep the existing preferred URL first for both MGU and ordinary receivers.
+    let urls = if root_first { [INSTRUMENT_ROOT, MAP_URL] } else { [MAP_URL, INSTRUMENT_ROOT] };
+    Value::array(urls.into_iter().map(Value::str).collect())
 }
 const BMW_IC_UUID: &str = "dd44b566-fa53-4893-b573-b6344b262958";
 const BMW_FIRST_IDR_WINDOW: Duration = Duration::from_secs(3);
@@ -36,39 +39,56 @@ const DIPLAY_MAIN_UUID: &str = "b7e6c5a0-1111-4000-8000-000000000001";
 const DIPLAY_ALT_UUID: &str = "b7e6c5a0-2222-4000-8000-000000000002";
 
 fn map_url_options(url: &str) -> Option<u8> {
-    instrument_url_options_inner(url, false, true)
+    parse_map_url(url, true)
 }
 
-fn instrument_url_options(url: &str, bmw_ic: bool) -> Option<u8> {
-    instrument_url_options_inner(url, bmw_ic, false)
-}
-
-fn instrument_url_options_permissive(url: &str, bmw_ic: bool) -> Option<u8> {
-    instrument_url_options_inner(url, bmw_ic, true)
-}
-
-fn instrument_url_options_inner(url: &str, bmw_ic: bool, ignore_unknown: bool) -> Option<u8> {
+// Routing tolerates receiver extensions. Diagnostics never echo their keys or values.
+fn parse_map_url(url: &str, allow_extensions: bool) -> Option<u8> {
     let (path, query) = url.split_once('?').map_or((url, None), |(p, q)| (p, Some(q)));
-    if path != MAP_URL && !(bmw_ic && path == BMW_IC_URL) { return None; }
+    if !matches!(path, INSTRUMENT_ROOT | MAP_URL) { return None; }
     let Some(query) = query else { return Some(0); };
-    // MGU22 appends these display options in ICDisplay::setShowUiUrl.
+    if query.contains('#') || query.bytes().any(|b| b.is_ascii_control()) { return None; }
     let mut options = 0;
+    let mut seen = 0;
     for option in query.split('&') {
-        if option.is_empty() { continue; }
-        let Some((mask, flag)) = (match option {
-            "showCompass=user" | "showCompass=yes" => Some((0b0001, 0b0001)),
-            "showCompass=no" => Some((0b0001, 0)),
-            "showETA=yes" => Some((0b0110, 0b0010)),
-            "showETA=no" => Some((0b0110, 0b0100)),
-            "showSpeedLimit=no" => Some((0b1000, 0b1000)),
-            "showSpeedLimit=yes" => Some((0b1000, 0)),
-            _ if ignore_unknown => None,
+        let (name, value) = option.split_once('=').unwrap_or((option, ""));
+        // Encoded keys must not bypass duplicate or content-type checks.
+        if name.is_empty() || name.contains('%') { return None; }
+        let (mask, flag) = match name {
+            "showCompass" | "showETA" | "showSpeedLimit" => {
+                let enabled = match value {
+                    "1" => true,
+                    "0" => false,
+                    v if v.eq_ignore_ascii_case("yes") || v.eq_ignore_ascii_case("user") => true,
+                    v if v.eq_ignore_ascii_case("no") => false,
+                    _ => return None,
+                };
+                match name {
+                    "showCompass" => (0b0001, u8::from(enabled)),
+                    "showETA" => (0b0110, if enabled { 0b0010 } else { 0b0100 }),
+                    _ => (0b1000, if enabled { 0 } else { 0b1000 }),
+                }
+            }
+            // This option selects content, not decoration. Never treat a card as a map.
+            "mapsPresentation" => {
+                if !value.eq_ignore_ascii_case("map") && !value.eq_ignore_ascii_case("anycontent") {
+                    return None;
+                }
+                (0b10000, 0)
+            }
+            // Layout hints (e.g. maneuverLayout) cannot override the negotiated safe area.
+            _ if allow_extensions => continue,
             _ => return None,
-        }) else { continue; };
-        if options & mask != 0 { return None; }
+        };
+        if seen & mask != 0 { return None; }
+        seen |= mask;
         options |= flag;
     }
     Some(options)
+}
+
+fn diagnostic_map_url(url: &str) -> &str {
+    if parse_map_url(url, false).is_some() { url } else { "<unknown_options>" }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -83,6 +103,7 @@ pub(crate) struct Display {
     encoder_fps: i32,
     declared_max_fps: Option<i32>,
     initial_map: Option<u8>,
+    initial_other_content: bool,
     suggest_urls: Vec<String>,
     bmw_instrument: bool,
 }
@@ -103,8 +124,7 @@ pub(crate) fn bmw_suggestion_list(info: &Value) -> String {
     let Some(value) = info.get("altScreenSuggestUIURLs") else { return "absent".into(); };
     let Some(urls) = value.as_array() else { return "invalid_type".into(); };
     let entries: Vec<_> = urls.iter().take(16).map(|entry| match entry.as_str() {
-        Some(url) if instrument_url_options(url, true).is_some() => url,
-        Some(url) if matches!(url.split('?').next(), Some(MAP_URL | BMW_IC_URL)) => "<unknown_options>",
+        Some(url) if matches!(url.split('?').next(), Some(MAP_URL | INSTRUMENT_ROOT)) => diagnostic_map_url(url),
         Some(_) => "<other_url>",
         None => "<invalid_type>",
     }).collect();
@@ -125,8 +145,8 @@ pub(crate) fn bmw_initial_urls(info: &Value) -> String {
         match url.as_str() {
             None => "invalid_type".into(),
             Some("") => "empty".into(),
-            Some(url) if instrument_url_options(url, true).is_some() => url.to_owned(),
-            Some(url) if matches!(url.split('?').next(), Some(MAP_URL | BMW_IC_URL)) => "instrument_url_unknown_options".into(),
+            Some(url) if parse_map_url(url, false).is_some() => url.to_owned(),
+            Some(url) if matches!(url.split('?').next(), Some(MAP_URL | INSTRUMENT_ROOT)) => "instrument_url_unknown_options".into(),
             _ => "other".into(),
         }
     }
@@ -209,8 +229,12 @@ impl Display {
         };
         let mut urls = d.as_dict().ok_or("display_invalid_type")?.iter()
             .filter(|(key, _)| key.as_str() == Some("initialURL"));
-        let initial_map = urls.next().and_then(|(_, value)| value.as_str()).and_then(map_url_options)
-            .filter(|_| urls.next().is_none());
+        let initial_url = urls.next().and_then(|(_, value)| value.as_str());
+        let duplicate = urls.next().is_some();
+        let initial_map = initial_url.filter(|_| !duplicate).and_then(map_url_options);
+        // An explicit card (or ambiguous selection) must not be replaced by a map
+        // probe just because altScreenSuggestUIURLs also advertises a map.
+        let initial_other_content = duplicate || initial_map.is_none() && initial_url.is_some_and(|url| !url.is_empty());
         let suggest_url = info.get("altScreenSuggestUIURLs").and_then(Value::as_array)
             .and_then(|urls| urls.iter().filter_map(Value::as_str).find(|url| map_url_options(url).is_some()))
             .map(str::to_owned);
@@ -222,7 +246,7 @@ impl Display {
             initial_appearance: crate::receiver_ui::declared_appearance(d),
             encoder_fps: declared_fps.unwrap_or(fps_limit as i32).min(fps_limit as i32),
             declared_max_fps: declared_fps,
-            initial_map, suggest_urls: suggest_url.into_iter().collect(), bmw_instrument: false,
+            initial_map, initial_other_content, suggest_urls: suggest_url.into_iter().collect(), bmw_instrument: false,
         })
     }
 
@@ -349,7 +373,7 @@ impl Offer {
         // but keep their proven startup when the receiver has not advertised one.
         if minimal_profile {
             let announced_map = info.get("altScreenSuggestUIURLs").and_then(Value::as_array)
-                .is_some_and(|urls| urls.iter().filter_map(Value::as_str).any(|url| instrument_url_options_permissive(url, true).is_some()));
+                .is_some_and(|urls| urls.iter().filter_map(Value::as_str).any(|url| map_url_options(url).is_some()));
             let invalid_auxiliary = info.get("displays").is_some_and(|value|
                 value.as_array().is_none_or(|displays| displays.iter().any(|display| display_kind(display) == Some(111))));
             return (announced_map && !invalid_auxiliary && source_capable()).then_some(Self::AwaitingDisplays);
@@ -418,11 +442,11 @@ impl Offer {
                 display.bmw_instrument = true;
                 display.suggest_urls.clear();
                 if use_firmware_url {
-                    display.suggest_urls.extend([BMW_IC_URL.to_owned(), MAP_URL.to_owned()]);
+                    display.suggest_urls.extend([INSTRUMENT_ROOT.to_owned(), MAP_URL.to_owned()]);
                 } else if let Some(urls) = info.get("altScreenSuggestUIURLs").and_then(Value::as_array) {
                     for url in urls.iter().filter_map(Value::as_str) {
                         // ICDisplay compares bare paths byte for byte. HUD options belong to showUI.
-                        if instrument_url_options_permissive(url, true).is_none() { continue; }
+                        if map_url_options(url).is_none() { continue; }
                         let path = url.split('?').next().unwrap_or(url);
                         if !display.suggest_urls.iter().any(|seen| seen == path) {
                             display.suggest_urls.push(path.to_owned());
@@ -670,12 +694,13 @@ impl MapSource for Encoder {
 
 #[derive(Default, Clone)]
 struct Request {
-    bmw_instrument: bool,
     display_index: Option<usize>,
     suggestion_index: Option<usize>,
     grant: Option<Arc<AtomicBool>>,
     grant_since: Option<Instant>,
     first_idr_written: Arc<AtomicBool>,
+    #[cfg(test)]
+    probe_written_at: Arc<std::sync::OnceLock<Instant>>,
     first_idr_recovery_request: Option<Instant>,
     stream_retry_request: Option<Instant>,
     map_options: Option<u8>,
@@ -727,42 +752,34 @@ fn before_first_idr_deadline(deadline: Option<Instant>) -> bool {
 }
 
 #[derive(Clone, Copy)]
-struct Selection { received_at: Instant, map_options: Option<u8>, bmw_root: bool }
+struct Selection { received_at: Instant, map_options: Option<u8> }
 
 impl Selection {
     fn parse(command: &str, body: &Value, received_at: Instant) -> Option<(String, Self)> {
         let id = crate::receiver_ui::display_target(body).ok()??;
-        // Queue early root URLs until for_profile checks the authenticated target.
-        let options_for = |url| instrument_url_options_permissive(url, true);
         let params = body.get("params");
         if params.is_some_and(|value| value.as_dict().is_none()) { return None; }
         let nested = params.and_then(|p| p.get("url"));
         let top = body.get("url");
-        let bmw_root = nested.or(top).and_then(Value::as_str).and_then(|url| url.split('?').next()) == Some(BMW_IC_URL);
         let map_options = match command {
             "stopUI" => None,
             "showUI" => {
                 match (nested, top) {
                     (Some(a), Some(b)) if a != b => {
                         let (a, b) = (a.as_str()?, b.as_str()?);
-                        let options = options_for(a)?;
-                        if a.split('?').next() != b.split('?').next() || options_for(b) != Some(options) { return None; }
+                        let options = map_url_options(a)?;
+                        if a.split('?').next() != b.split('?').next() || map_url_options(b) != Some(options) { return None; }
                         Some(options)
                     }
                     _ => match nested.or(top) {
-                        Some(url) => options_for(url.as_str()?),
+                        Some(url) => map_url_options(url.as_str()?),
                         None => None,
                     },
                 }
             }
             _ => return None,
         };
-        Some((id, Self { received_at, map_options, bmw_root }))
-    }
-
-    fn for_profile(mut self, bmw_instrument: bool) -> Self {
-        if self.bmw_root && !bmw_instrument { self.map_options = None; }
-        self
+        Some((id, Self { received_at, map_options }))
     }
 
     fn follows(self, previous: Self) -> bool {
@@ -930,12 +947,12 @@ impl Ingress {
             same_uuid(id, BMW_IC_UUID) || same_uuid(id, BMW_STAGE_UUID) ||
                 matches!(&*self.state.lock(), IngressState::Active { uuids, .. } if uuids.iter().any(|uuid| same_uuid(uuid, id)))
         });
-        if !instrument_target && !matches!(path, Some(MAP_URL | "maps:/car/instrumentcluster")) { return; }
+        if !instrument_target && !matches!(path, Some(MAP_URL | INSTRUMENT_ROOT)) { return; }
         if self.trace_count.fetch_add(1, Ordering::Relaxed) >= 12 { return; }
         let uuid = target.and_then(|id| uuid::Uuid::parse_str(&id).ok());
         let kind = match url.and_then(Value::as_str) {
-            Some(value) if map_url_options(value).is_some() => "instrument_map",
-            _ if path == Some("maps:/car/instrumentcluster") => "instrument_root",
+            Some(value) if map_url_options(value).is_some() =>
+                if path == Some(INSTRUMENT_ROOT) { "instrument_root" } else { "instrument_map" },
             _ if url.is_none() => "absent",
             _ => "unsupported",
         };
@@ -973,7 +990,6 @@ impl Ingress {
             }
             IngressState::Active { uuids, latest, since, request } if received_at >= *since => {
                 if let Some(index) = uuids.iter().position(|uuid| same_uuid(uuid, &id)) {
-                    let selection = selection.for_profile(request.borrow().bmw_instrument);
                     if first_request() && latest[index].is_none_or(|previous| selection.follows(previous)) {
                         latest[index] = Some(selection);
                         if request.send_if_modified(|desired| {
@@ -1009,7 +1025,7 @@ impl Ingress {
             entries.sort_by_key(|(_, selected)| selected.received_at);
             for (id, selection) in entries.iter().filter(|(_, selected)| selected.received_at >= since) {
                 if let Some(index) = uuids.iter().position(|uuid| same_uuid(uuid, id)) {
-                    let selection = selection.for_profile(initial.bmw_instrument);
+                    let selection = *selection;
                     if latest[index].is_none_or(|previous| selection.follows(previous)) {
                         latest[index] = Some(selection);
                         selection.apply_to_display(index, &mut initial);
@@ -1113,6 +1129,8 @@ impl Commands {
             "ambiguous_instrument_display"
         } else if initial_map.is_some() {
             "initial_map_selected"
+        } else if displays[0].initial_other_content {
+            "initial_non_map_or_ambiguous"
         } else if !suggestion_url {
             "no_suggestion_url"
         } else {
@@ -1124,7 +1142,6 @@ impl Commands {
         if !displays.is_empty() {
             // A BMW IC can stop before its first showUI, even when /info also lists Stage.
             let rx = ingress.attach_displays(displays.iter().map(|d| d.uuid.clone()).collect(), since, Request {
-                bmw_instrument: matches!(displays.as_slice(), [display] if display.bmw_instrument),
                 display_index: (initial_display.is_some() || single_bmw_ic).then_some(0),
                 suggestion_index: displays.iter().position(|display| !display.suggest_urls.is_empty()),
                 grant: initial_map.map(|_| Arc::new(AtomicBool::new(true))),
@@ -1246,6 +1263,45 @@ struct RetiredStream {
 struct ProbeRetirement {
     stream: RetiredStream,
     wrote_idr: bool,
+}
+
+// A BMW IC can defer showUI until the driver opens the map. Keep the original
+// encoder and transport, but no frame, sampler task or feedback target.
+struct IdleProbe<S> {
+    origin: ProbeOrigin,
+    lease: Option<InstrumentMainLease>,
+    round: u64,
+    card: u64,
+    source: Arc<S>,
+    stream: RetiredStream,
+    peer: tokio::net::tcp::OwnedReadHalf,
+}
+
+impl<S> IdleProbe<S> {
+    // A completed probe owns a real allocation. A temporary main borrow may
+    // delay its use, but only the original permanent lease can resume it.
+    fn main_ready(&mut self, session: &ScreenSession, request: &Request, map: Option<MapStatus>) -> Result<bool, &'static str> {
+        if request.selection != self.origin.selection ||
+            (request.has_live_grant() && !self.origin.accepts_grant(request)) { return Err("selection_changed"); }
+        if !map.is_some_and(|m| m.active && m.round == self.round) { return Err("map_changed"); }
+        if self.peer_closed() { return Err("video_closed"); }
+        if current_main_connection(session) != Some(self.origin.main) {
+            match self.lease.as_mut().and_then(|lease| lease.after_borrow(session)) {
+                Some(Some(main)) => self.origin.main = main,
+                Some(None) => return Ok(false),
+                None => return Err("main_changed"),
+            }
+        }
+        Ok(true)
+    }
+
+    fn peer_closed(&self) -> bool {
+        // The video channel is outbound only. Check for EOF without a keepalive.
+        match self.peer.try_read(&mut [0]) {
+            Ok(n) => n == 0,
+            Err(e) => !matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted),
+        }
+    }
 }
 
 impl Cleanup {
@@ -1482,6 +1538,7 @@ async fn run<S: MapSource>(displays: Vec<Display>, session: Arc<ScreenSession>, 
     let mut previous_probe_attempt = None;
     let mut handoff_first_deadline = None;
     let mut retiring_probe: Option<(ProbeOrigin, tokio::task::JoinHandle<()>)> = None;
+    let mut idle_probe: Option<IdleProbe<S>> = None;
     let mut late_setup_reply = None;
     let mut reported_probe_waits = Vec::new();
     let mut reported_show = 0;
@@ -1512,6 +1569,54 @@ async fn run<S: MapSource>(displays: Vec<Display>, session: Arc<ScreenSession>, 
             }
         }
         let status = (suggestion_target.is_some() || pending_cleanup.is_some() || desired.has_live_grant()).then(map_status);
+        if let Some(mut idle) = idle_probe.take() {
+            let ready = idle.main_ready(&session, &desired, status);
+            if ready == Ok(false) {
+                deferred_show_for_main = desired.has_live_grant().then_some(desired.show_revision);
+                idle_probe = Some(idle);
+                tokio::select! {
+                    _ = wait_for_instrument_session_end(&session) => return,
+                    changed = rx.changed() => if changed.is_err() { return; },
+                    _ = tokio::time::sleep(Duration::from_millis(100)) => (),
+                }
+                continue;
+            }
+            let reason = ready.err();
+            if reason.is_none() && !desired.has_live_grant() {
+                idle_probe = Some(idle);
+            } else {
+                let origin = idle.origin;
+                let display = &displays[origin.display_index];
+                let trace = session.control.trace_id();
+                let conn = idle.stream.connection;
+                let mut allocation = Some(idle.stream);
+                if let Some(reason) = reason {
+                    crate::emit_log(&format!("CLUSTER-PROBE: RTSP#{trace} retiring idle type111 connection={conn} reason={reason}"));
+                } else if let Some(grant) = desired.grant.as_ref() {
+                    let deadline = if deferred_show_for_main.take() == Some(desired.show_revision) {
+                        Some(Instant::now() + BMW_FIRST_IDR_WINDOW)
+                    } else { desired.first_idr_deadline(display) };
+                    crate::emit_log(&format!("CLUSTER-PROBE: RTSP#{trace} late showUI revision={} reusing idle type111 connection={conn} requesting live IDR", desired.show_revision));
+                    let result = tokio::select! {
+                        biased;
+                        _ = wait_for_instrument_session_end(&session) => return,
+                        result = stream(display, &session, &rx, grant, origin.main, idle.source, idle.round,
+                            desired.show_revision, StreamStart::Probe { card: idle.card, overlap: None },
+                            deadline, map_status, &mut allocation) => result,
+                    };
+                    if let Err(error) = result {
+                        crate::emit_log(&format!("CLUSTER-PROBE: RTSP#{trace} resumed type111 stopped: {}", error.detail()));
+                    }
+                }
+                if let Some(stream) = allocation {
+                    let mut cleanup = Cleanup::new(stream, origin.display_index, Some(idle.round), origin.show_revision, idle.card);
+                    cleanup.is_probe = true;
+                    cleanup.probe_origin = Some(origin);
+                    pending_cleanup = Some(cleanup);
+                }
+                continue;
+            }
+        }
         let ready_round = status.and_then(MapStatus::ready_round);
         if probe_before_show && desired.has_live_grant() && desired.show_revision > reported_show {
             reported_show = desired.show_revision;
@@ -1713,8 +1818,9 @@ async fn run<S: MapSource>(displays: Vec<Display>, session: Arc<ScreenSession>, 
                     }) {
                     let probe = image_probe.get_or_insert_with(|| {
                         let display = suggest_display.clone();
+                        let holding_probe = idle_probe.is_some();
                         tokio::task::spawn_blocking(move || {
-                            S::has_image(&display, card).then(|| (card, Instant::now()))
+                            (holding_probe || S::has_image(&display, card)).then(|| (card, Instant::now()))
                         })
                     });
                     // A receiver's own showUI must be able to proceed while the probe is in flight.
@@ -1754,7 +1860,8 @@ async fn run<S: MapSource>(displays: Vec<Display>, session: Arc<ScreenSession>, 
                                 result
                             })
                         };
-                        let (started, cseq) = suggest_ui(&session, &suggest_display.suggest_urls, &check).await;
+                        let idle_selection = idle_probe.as_ref().map(|_| rx.clone());
+                        let (started, cseq) = suggest_ui(&session, &suggest_display.suggest_urls, &check, idle_selection).await;
                         if started {
                             suggestion.mark_suggested(status.round, connection, phase);
                             if main_replaced {
@@ -1805,7 +1912,7 @@ async fn run<S: MapSource>(displays: Vec<Display>, session: Arc<ScreenSession>, 
                     biased;
                     _ = wait_for_instrument_session_end(&session) => return,
                     result = probe_instrument_first_frame(
-                        display, &session, &rx, origin, status, open_source, map_status, &mut retired, &mut setup_progress, &mut sampler,
+                        display, &session, &rx, origin, status, open_source, map_status, &mut retired, &mut setup_progress, &mut sampler, &mut idle_probe,
                     ) => result,
                 };
                 match setup_progress {
@@ -2034,7 +2141,8 @@ async fn report_foreground_map<S: MapSource>(session: Arc<ScreenSession>, rx: wa
     }
 }
 
-async fn suggest_ui(session: &ScreenSession, urls: &[String], check: crate::rtsp::CheckedWrite<'_>) -> (bool, Option<i32>) {
+async fn suggest_ui(session: &ScreenSession, urls: &[String], check: crate::rtsp::CheckedWrite<'_>,
+    idle_selection: Option<watch::Receiver<Request>>) -> (bool, Option<i32>) {
     let body = bplist::encode(&Value::dict(vec![
         ("type", Value::str("suggestUI")),
         ("params", Value::dict(vec![("urls", Value::array(urls.iter().map(|url| Value::str(url)).collect()))])),
@@ -2045,9 +2153,27 @@ async fn suggest_ui(session: &ScreenSession, urls: &[String], check: crate::rtsp
         if result.as_ref().is_ok_and(|count| *count > 0) { started.store(true, Ordering::Release); }
         result
     });
-    match session.control.post_map_suggestion(&body, &track_write).await {
+    let post = session.control.post_map_suggestion(&body, &track_write);
+    let result = if let Some(mut selection) = idle_selection {
+        // A repeat hint can wait for the control writer as long as the IC's entire
+        // first-frame window. Leave the worker's own watch cursor untouched.
+        tokio::pin!(post);
+        tokio::select! {
+            result = &mut post => result,
+            _ = wait_for_instrument_session_end(session) => return (false, None),
+            _ = async {
+                let _ = selection.wait_for(|r| r.has_live_grant() || r.selection != 0).await;
+            } => {
+                // Once a prefix reached the wire we must finish the RTSP message.
+                if !started.load(Ordering::Acquire) { return (false, None); }
+                post.await
+            }
+        }
+    } else { post.await };
+    match result {
         Ok(None) => (false, None),
         Ok(Some(cseq)) => {
+            let urls: Vec<_> = urls.iter().map(|url| diagnostic_map_url(url)).collect();
             crate::emit_log(&format!("CLUSTER: map suggestion written RTSP#{} CSeq={cseq} urls={urls:?}; waiting for receiver showUI",
                 session.control.trace_id()));
             (true, Some(cseq))
@@ -2088,8 +2214,8 @@ fn current_main_connection(session: &ScreenSession) -> Option<u64> {
     Some(main.id)
 }
 
-// Only an established instrument stream may wait for a temporary main-screen
-// borrow. SETUP, probes and every actual frame write still require a live main.
+// Established streams (including BMW probes after their first IDR) may wait
+// for a temporary main borrow. SETUP and frame writes still require a live main.
 struct InstrumentMainLease {
     modes: Arc<parking_lot::Mutex<crate::modes::Modes>>,
     permanent: u64,
@@ -2230,6 +2356,7 @@ async fn probe_instrument_first_frame<S: MapSource>(display: &Display, session: 
     open_source: fn(&Display, u64, u64) -> Option<S>, map_status: fn() -> MapStatus,
     retired: &mut Option<ProbeRetirement>, setup_progress: &mut ProbeSetupProgress,
     retiring_sampler: &mut Option<tokio::task::JoinHandle<()>>,
+    idle_probe: &mut Option<IdleProbe<S>>,
 ) -> Result<&'static str, String> {
     let shared = session.shared.as_ref().ok_or("pair-verify unavailable")?;
     let round = status.ready_round().ok_or("map not ready")?;
@@ -2382,10 +2509,12 @@ async fn probe_instrument_first_frame<S: MapSource>(display: &Display, session: 
             !before_first_idr_deadline(current.first_idr_deadline(display));
     }
     let socket = socket.map_err(|e| e.to_string())?.ok_or("connect type111 TCP failed")?;
-    let mut sender = ScreenSender::new(socket.into_split().1, ScreenCipher::ChaCha(airplay::stream_key(shared, conn as u64)),
+    let (peer, writer) = socket.into_split();
+    let mut sender = ScreenSender::new(writer, ScreenCipher::ChaCha(airplay::stream_key(shared, conn as u64)),
         display.width as u32, display.height as u32, false);
     sender.mark_instrument_probe(trace, conn);
-    sender.attach_instrument_diagnostics(&session.params.pipeline, conn, &display.uuid);
+    sender.set_instrument_connection(conn);
+    let lease = display.bmw_instrument.then(|| InstrumentMainLease::capture(session, main)).flatten();
     let sender = retirement.stream.sender_until_teardown.insert(Box::new(sender));
     let mut selection = rx.clone();
     let selected = match tokio::time::timeout_at(show_deadline, selection.wait_for(selection_changed)).await {
@@ -2433,8 +2562,11 @@ async fn probe_instrument_first_frame<S: MapSource>(display: &Display, session: 
                         result => result.map_err(|error| error.to_string())?,
                     };
                     if retirement.wrote_idr {
+                        let completed_at = Instant::now();
+                        #[cfg(test)]
+                        let _ = rx.borrow().probe_written_at.set(completed_at);
                         written_probe = Some(WrittenProbeFrame { guidance: sample.map.guidance, scene: sample.map.scene,
-                            sampled_at: sample.sampled_at, completed_at: Instant::now(), presentation: sample.presentation });
+                            completed_at, presentation: sample.presentation });
                         crate::emit_log(&format!("CLUSTER-PROBE: RTSP#{trace} showUI wait expired; first config and IDR written connection={conn} card={bound_card} bytes={}", sample.frame.len()));
                         break;
                     }
@@ -2447,13 +2579,22 @@ async fn probe_instrument_first_frame<S: MapSource>(display: &Display, session: 
         }
         let sent = retirement.wrote_idr;
         if sent {
+            let _probe_feedback = written_probe.as_ref().and_then(|frame|
+                InstrumentTarget::publish(&mut session.params.pipeline.lock(), trace, conn as u64,
+                    &display.uuid, (bound_card, frame.scene), None));
             match tokio::time::timeout(Duration::from_secs(2), selection.wait_for(selection_changed)).await {
                 Ok(Ok(request)) => request.clone(),
                 Ok(Err(_)) => return Ok("session closed after IDR"),
                 Err(_) => {
                     // The timeout and the control reader can wake in the same tick.
                     let current = rx.borrow();
-                    if !selection_changed(&current) { return Ok("no receiver selection within 2s after IDR"); }
+                    if !selection_changed(&current) {
+                        if !display.bmw_instrument { return Ok("no receiver selection within 2s after IDR"); }
+                        let stream = retired.take().ok_or("missing confirmed type111 probe")?.stream;
+                        *idle_probe = Some(IdleProbe { origin, lease, round, card: bound_card, source, stream, peer });
+                        crate::emit_log(&format!("CLUSTER-PROBE: RTSP#{trace} no showUI after 2s; holding idle type111 connection={conn} sampling=paused"));
+                        return Ok("waiting for BMW showUI on original socket");
+                    }
                     current.clone()
                 }
             }
@@ -2468,6 +2609,13 @@ async fn probe_instrument_first_frame<S: MapSource>(display: &Display, session: 
     if !request.has_live_grant() { return Ok("receiver stopped selection before or after probe IDR"); }
     let current_map = map_status();
     let grant = request.grant.as_ref().ok_or("missing instrument grant")?;
+    // showUI can arrive during a borrow even before the two-second wait expires.
+    if retirement.wrote_idr && lease.is_some() && origin.accepts_grant(&request) &&
+        active_main_connection(session, grant) != Some(main) {
+        let stream = retired.take().ok_or("missing confirmed type111 probe")?.stream;
+        *idle_probe = Some(IdleProbe { origin, lease, round, card: bound_card, source, stream, peer });
+        return Ok("checking BMW main lease before resuming probe");
+    }
     // A batched stop or display switch can be hidden by the latest watch value.
     if !origin.accepts_grant(&request) ||
         active_main_connection(session, grant) != Some(main) || !current_map.active || current_map.round != round {
@@ -2478,7 +2626,7 @@ async fn probe_instrument_first_frame<S: MapSource>(display: &Display, session: 
     // The control reader can register showUI just after the socket completes the
     // probe write. Coalesce that handoff without delaying either path.
     let overlap = written_probe.filter(|frame|
-        request.grant_since.is_some_and(|at| at <= frame.completed_at + PROBE_HANDOFF_GRACE));
+        probe_handoff(frame.completed_at, request.grant_since));
     let delayed_first_deadline = ack_window(&request);
     let mut allocation = retired.take().map(|probe| probe.stream);
     let original_first_deadline = request.first_idr_deadline(display);
@@ -2516,11 +2664,14 @@ impl ProbeSample {
     }
 }
 
+fn probe_handoff(completed_at: Instant, grant_since: Option<Instant>) -> bool {
+    grant_since.is_some_and(|at| at <= completed_at + PROBE_HANDOFF_GRACE)
+}
+
 #[derive(Clone, Copy)]
 struct WrittenProbeFrame {
     guidance: u64,
     scene: u64,
-    sampled_at: Instant,
     completed_at: Instant,
     presentation: Presentation,
 }
@@ -2724,7 +2875,7 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
                     let mut sender = ScreenSender::new(write, ScreenCipher::ChaCha(airplay::stream_key(shared, conn as u64)),
                         display.width as u32, display.height as u32, false);
                     sender.mark_instrument_map();
-                    sender.attach_instrument_diagnostics(&session.params.pipeline, conn, &display.uuid);
+                    sender.set_instrument_connection(conn);
                     sender.set_ownership(grant.clone());
                     Box::new(sender)
                 });
@@ -2748,7 +2899,12 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
         let mut idr_attempts = 0;
         let mut idr_revision = None;
         let mut last_written_options = None;
+        let mut adopted_probe_view = None;
         let mut last_written_scene = None;
+        // Feedback follows the visible map, not the longer-lived TCP allocation.
+        let publish = |card, scene| InstrumentTarget::publish(&mut session.params.pipeline.lock(),
+            session.control.trace_id(), connection as u64, &display.uuid, (card, scene), Some(grant));
+        let mut feedback = None;
         let mut rebind = MapRebindWait::default();
         let write_limit = Duration::from_millis(750);
         let mut write_wait = Duration::ZERO;
@@ -2760,14 +2916,13 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
                 if selected(&current) &&
                     current.presentation(display) == frame.presentation &&
                     // The probe was freshness-checked at first write. A slow TCP
-                    // drain does not invalidate the IDR just delivered to IDC23.
+                    // drain does not invalidate the IDR just delivered to the instrument.
                     current.keyframe == keyframe_baseline &&
-                    (if display.bmw_instrument && !same_uuid(&display.uuid, BMW_IC_UUID) {
-                        frame.completed_at
-                    } else { frame.sampled_at }).elapsed() < Duration::from_secs(1) &&
+                    frame.completed_at.elapsed() < Duration::from_secs(1) &&
                     map.ready_round() == Some(round) && (map.guidance, map.scene) == (frame.guidance, frame.scene) &&
                     source_card.as_ref().is_some_and(|card| card.load(Ordering::Acquire) == map.card) && encoder.is_current() {
                     first_written = true;
+                    adopted_probe_view = Some(frame.presentation);
                     last_written_options = Some(current.options_revision);
                     last_written_scene = Some(frame.scene);
                     first_idr_written.store(true, Ordering::Release);
@@ -2777,6 +2932,7 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
                 }
             };
             if let Some(options_revision) = last_written_options {
+                feedback = publish(map.card, frame.scene);
                 crate::emit_log(&format!("CLUSTER-PROBE: RTSP#{} adopted in-flight IDR connection={connection} revision={show_revision}",
                     session.control.trace_id()));
                 // The probe was sampled before SETUP and the showUI wait. Start the
@@ -2790,6 +2946,7 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
         let mut parked = false;
         loop {
             if !grant_current() {
+                feedback.take();
                 let before_deadline = !first_written && before_first_idr_deadline(first_idr_deadline);
                 if (!first_written && !before_deadline) || !session.session_is_live() || !selected(&rx.borrow()) { break; }
                 match lease.as_mut().and_then(|lease| lease.after_borrow(session)) {
@@ -2845,6 +3002,7 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
                     break;
                 }
                 if missing {
+                    feedback.take();
                     if !grant_current() { continue; }
                     needs_idr = true;
                     sample = None;
@@ -2888,8 +3046,13 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
             let guidance = map.guidance;
             let scene = map.scene;
             let frame_source = source_card.as_ref().map(|_| (map.card, scene));
+            if feedback.as_ref().is_some_and(|target| target.source != (map.card, scene)) ||
+                last_written_options != Some(options_revision) {
+                feedback.take();
+            }
             if first_written && !blank_written &&
                 capture_failed_since.is_some_and(|at| at.elapsed() >= Duration::from_secs(2)) {
+                feedback.take();
                 let source = encoder.clone();
                 let sampled_at = Instant::now();
                 let clear = tokio::task::spawn_blocking(move || source.sample(Sample::Clear(true))).await.ok().flatten();
@@ -2926,7 +3089,11 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
                 let source = encoder.clone();
                 let sampled_at = Instant::now();
                 // A replacement cannot depend on an access unit that never reached the decoder.
-                needs_idr |= !first_written || sample.is_some() || scene_changed || last_written_options != Some(options_revision);
+                // A second showUI may supply ETA/compass options after probe adoption
+                // but before the first live frame. The decoder still has the same reference.
+                let view_changed = last_written_options != Some(options_revision) &&
+                    adopted_probe_view != Some(presentation);
+                needs_idr |= !first_written || sample.is_some() || scene_changed || view_changed;
                 let sync = needs_idr || next_key != written_keyframe;
                 let drawing = tokio::task::spawn_blocking(move || {
                     if !source.set_presentation(presentation) { return None; }
@@ -2985,6 +3152,7 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
                 }
                 let missing = map_status();
                 if first_written && authorized() && missing.round == round && missing.ready_round().is_none() {
+                    feedback.take();
                     let source = encoder.clone();
                     let sampled_at = Instant::now();
                     let clear = tokio::task::spawn_blocking(move ||source.sample(Sample::Clear(false))).await.ok().flatten();
@@ -3038,6 +3206,9 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
                 }
                 continue;
             }
+            if feedback.is_none() {
+                feedback = publish(map.card, scene);
+            }
             if !first_written {
                 let elapsed = grant_since.map(|at| at.elapsed().as_millis());
                 crate::emit_log(&format!("CLUSTER: first IDR written show_to_wire_ms={elapsed:?}"));
@@ -3064,6 +3235,7 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
             capture_failed_since = None;
             blank_written = false;
             idr_attempts = 0;
+            adopted_probe_view = None;
             last_written_options = Some(frame.options_revision);
             last_written_scene = Some(scene);
             wait_for_next_map_frame(&mut keyframe_requests, selected, (frame.options_revision, frame.guidance), round, written_keyframe,
@@ -3171,7 +3343,7 @@ mod tests {
             assert_eq!(chosen.len(),1);
             assert!(chosen[0].bmw_instrument && chosen[0].initial_map.is_none());
             assert_eq!(chosen[0].uuid,AUX);
-            assert_eq!(chosen[0].suggest_urls,[BMW_IC_URL,MAP_URL]);
+            assert_eq!(chosen[0].suggest_urls,[INSTRUMENT_ROOT,MAP_URL]);
             assert_eq!(chosen[0].background,[0,0,1792,718].map(|v| v*scale as i32));
             assert_eq!(chosen[0].safe,[650,150,492,420].map(|v| v*scale as i32));
             assert!(resolve(model,other.clone(),Some(Value::array(vec![])))[0].suggest_urls.is_empty());
@@ -3185,9 +3357,6 @@ mod tests {
             assert_eq!(wrong_size.len(),2);
             assert!(wrong_size.iter().all(|d| d.suggest_urls.is_empty()));
         }
-        let (_, early) = Selection::parse("showUI",&command(AUX,BMW_IC_URL),Instant::now()).unwrap();
-        assert_eq!(early.for_profile(true).map_options,Some(0));
-        assert_eq!(early.for_profile(false).map_options,None);
     }
 
     fn aux() -> Display { declared(vec![display(111,AUX),display(110,MAIN)]).unwrap() }
@@ -3288,7 +3457,7 @@ mod tests {
         let accepted = Value::dict(vec![("enabledFeatures",Value::array(vec![Value::str("altScreen")]))]);
         let resolved = Offer::AwaitingDisplays.resolve(&info, &accepted).unwrap();
         assert!(resolved[0].bmw_instrument);
-        assert_eq!(resolved[0].suggest_urls, vec![BMW_IC_URL, MAP_URL]);
+        assert_eq!(resolved[0].suggest_urls, vec![INSTRUMENT_ROOT, MAP_URL]);
     }
 
     #[test]
@@ -3470,7 +3639,11 @@ mod tests {
         use crate::screen_resource::tests::Fixture;
         for (url, accepted, available, expected) in [
             (None, true, true, Some(false)),
-            (Some("maps:/car/instrumentcluster/map?x=1"), true, true, Some(false)),
+            (Some("maps:/car/instrumentcluster/map?x=1"), true, true, Some(true)),
+            (Some(INSTRUMENT_ROOT), true, true, Some(true)),
+            (Some(INSTRUMENT_ROOT), false, true, None),
+            (Some("maps:/car/instrumentcluster?mapsPresentation=instructioncard"), true, true, Some(false)),
+            (Some("maps:/car/instrumentcluster/instructioncard?showETA=yes"), true, true, Some(false)),
             (Some(BMW_MAP_URL), true, true, Some(true)),
             (Some(MAP_URL), false, true, None),
             (Some(MAP_URL), true, false, None),
@@ -3599,7 +3772,7 @@ mod tests {
         let summary = bmw_initial_urls(&info(vec![panel(BMW_IC_UUID, vec![])]));
         assert!(summary.contains("IC.initialURL=absent"));
         assert!(summary.contains("Stage.initialURL=display_absent"));
-        let summary = bmw_initial_urls(&info(vec![panel(BMW_IC_UUID, vec![BMW_IC_URL, MAP_URL])]));
+        let summary = bmw_initial_urls(&info(vec![panel(BMW_IC_UUID, vec![INSTRUMENT_ROOT, MAP_URL])]));
         assert!(summary.contains("IC.initialURL=duplicate_field"));
     }
 
@@ -3758,7 +3931,7 @@ mod tests {
             let ingress = f.session.control.cluster_ingress();
             ingress.configure_views(f.session.control.cluster_display.get().unwrap());
             if phase == Show::BeforeAttach {
-                ingress.queue("showUI",&command(AUX,BMW_IC_URL),Instant::now(),|| true);
+                ingress.queue("showUI",&command(AUX,INSTRUMENT_ROOT),Instant::now(),|| true);
                 ingress.queue("showUI",&command(STAGE,MAP_URL),Instant::now(),|| true);
             }
             let mut workers = Vec::new();
@@ -3783,7 +3956,7 @@ mod tests {
             assert_eq!(stream.get("uuid").and_then(Value::as_str),Some(AUX));
             let conn = stream.get("streamConnectionID").and_then(Value::as_int).unwrap();
             let video = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            if phase == Show::DuringSetup { assert!(commands.handle("showUI",&command(AUX,BMW_IC_URL))); }
+            if phase == Show::DuringSetup { assert!(commands.handle("showUI",&command(AUX,INSTRUMENT_ROOT))); }
             reply(&mut f.car,&setup,200,&instrument_allocation(AUX,conn,&video)).await;
             let (mut socket,_) = timeout(limit,video.accept()).await.unwrap().unwrap();
             let key = airplay::stream_key(f.session.shared.as_ref().unwrap(),conn as u64);
@@ -3791,8 +3964,8 @@ mod tests {
                 let mut header = [0;128];
                 timeout(limit,socket.read_exact(&mut header)).await.unwrap().unwrap();
                 if phase == Show::DuringProbeWrite && index == 0 {
-                    assert!(commands.handle("showUI",&command(AUX,BMW_IC_URL)));
-                    assert!(commands.handle("showUI",&command(AUX,BMW_IC_URL)));
+                    assert!(commands.handle("showUI",&command(AUX,INSTRUMENT_ROOT)));
+                    assert!(commands.handle("showUI",&command(AUX,INSTRUMENT_ROOT)));
                 }
                 assert_eq!(header[4],opcode);
                 let mut data = vec![0;u32::from_le_bytes(header[..4].try_into().unwrap()) as usize];
@@ -3813,7 +3986,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn initial_instruction_card_does_not_probe_even_with_an_advertised_map() {
+        use crate::screen_resource::tests::{read, reply};
+        use tokio::{io::AsyncReadExt, time::timeout};
+        for url in ["maps:/car/instrumentcluster/instructioncard",
+                    "maps:/car/instrumentcluster/map?mapsPresentation=instructioncard"] {
+            let mut info = startup_info(Some(url));
+            let Value::Dict(fields) = &mut info else { unreachable!() };
+            fields.push((Value::str("altScreenSuggestUIURLs"), Value::array(vec![Value::str(INSTRUMENT_ROOT)])));
+            let (mut f, info, _main, _peer) = fixture_with_info(info, MAIN, Offer::AwaitingDisplays).await;
+            f.session.params.pipeline.lock().control_ready = true;
+            let mut workers = Vec::new();
+            let commands = Commands::with_source(&info, &accepted_alt_screen(), f.session.clone(), &mut workers,
+                |_| true, |_, _, _| Some(FixtureMap), ready_map);
+            let hint = timeout(Duration::from_secs(2), read(&mut f.car)).await.unwrap();
+            assert_eq!(bplist::parse(&hint.body).unwrap().get("type").and_then(Value::as_str), Some("suggestUI"));
+            reply(&mut f.car, &hint, 200, &[]).await;
+            assert!(timeout(Duration::from_millis(500), f.car.read_u8()).await.is_err(),
+                "a suggestion alone cannot replace the selected card");
+            assert!(commands.handle("showUI", &command(AUX, INSTRUMENT_ROOT)));
+            let setup = timeout(Duration::from_secs(2), read(&mut f.car)).await.unwrap();
+            assert!(setup.first_line.starts_with("SETUP "));
+            reply(&mut f.car, &setup, 400, &[]).await;
+            drop(commands);
+            workers.pop().unwrap().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn generic_instrument_probes_after_setup_and_keeps_the_selected_allocation() {
+        exercise_generic_probe(true).await;
+    }
+
+    #[tokio::test]
+    async fn generic_instrument_retires_unselected_probe_after_timeout() {
+        exercise_generic_probe(false).await;
+    }
+
+    async fn exercise_generic_probe(select: bool) {
         use crate::screen_resource::tests::{read, reply};
         use tokio::{io::AsyncReadExt, net::TcpListener, time::timeout};
 
@@ -3848,10 +4058,15 @@ mod tests {
             if opcode == 1 { assert_eq!(crate::h264::avcc_dimensions(&bytes), Some((64, 48))); }
         }
 
-        assert!(commands.handle("showUI", &command(AUX, MAP_URL)));
-        assert!(timeout(Duration::from_millis(150), f.car.read_u8()).await.is_err(), "showUI must not allocate a new stream");
-        assert!(commands.handle("stopUI", &command(AUX, "")));
-        let teardown = timeout(Duration::from_secs(2), read(&mut f.car)).await.unwrap();
+        if select {
+            assert!(commands.handle("showUI", &command(AUX, MAP_URL)));
+            assert!(timeout(Duration::from_millis(150), f.car.read_u8()).await.is_err(), "showUI must not allocate a new stream");
+            assert!(commands.handle("stopUI", &command(AUX, "")));
+        } else {
+            // read() has its own 2s timeout. Verify silence first, then read the retirement.
+            assert!(timeout(Duration::from_secs(1), f.car.read_u8()).await.is_err());
+        }
+        let teardown = read(&mut f.car).await;
         assert!(teardown.first_line.starts_with("TEARDOWN "));
         assert_eq!(teardown.body, stream_body(AUX, None));
         reply(&mut f.car, &teardown, 200, &[]).await;
@@ -3872,6 +4087,7 @@ mod tests {
     #[tokio::test]
     async fn instrument_probe_updates_show_overlays_without_a_second_initial_idr() {
         exercise_instrument_probe(ProbeExit::BoundaryShowOptions).await;
+        exercise_instrument_probe(ProbeExit::BoundaryFollowupOptions).await;
     }
 
     #[tokio::test]
@@ -3890,8 +4106,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn instrument_probe_writes_one_config_and_idr_before_receiver_selection() {
-        exercise_instrument_probe(ProbeExit::NoShow).await;
+    async fn bmw_idle_probe_keeps_one_allocation_and_resumes_with_live_idr() {
+        exercise_instrument_probe(ProbeExit::TimeoutShow).await;
+        exercise_instrument_probe(ProbeExit::IdleShow).await;
+        exercise_instrument_probe(ProbeExit::IdleQueuedHint).await;
+        exercise_instrument_probe(ProbeExit::IdleBorrowShow).await;
+    }
+
+    #[tokio::test]
+    async fn bmw_idle_probe_stops_or_disconnects_before_show_ui() {
+        exercise_instrument_probe(ProbeExit::IdleStop).await;
+        exercise_instrument_probe(ProbeExit::IdleBorrowStop).await;
+        exercise_instrument_probe(ProbeExit::IdleReselected).await;
+        exercise_instrument_probe(ProbeExit::IdleQueuedDisconnect).await;
+        exercise_instrument_probe(ProbeExit::IdleVideoEof).await;
+    }
+
+    #[tokio::test]
+    async fn bmw_idle_probe_stays_quiet_until_disconnect_after_long_wait() {
+        // Advancing Tokio time changes its offset from RTSP's monotonic timestamps.
+        // Keep subsequent SETUP deadlines on a separate runtime.
+        exercise_instrument_probe(ProbeExit::IdleDisconnect).await;
     }
 
     #[tokio::test]
@@ -4099,7 +4334,6 @@ mod tests {
         assert!(probe.first_line.starts_with("SETUP "));
         assert!(in_use.load(Ordering::Acquire));
         selection.send_modify(|request| {
-            request.bmw_instrument = true;
             request.display_index = Some(0);
             request.grant = Some(Arc::new(AtomicBool::new(true)));
             request.grant_since = Some(Instant::now());
@@ -4176,7 +4410,6 @@ mod tests {
         let probe = read(&mut f.car).await;
         assert!(probe.first_line.starts_with("SETUP "));
         selection.send_modify(|request| {
-            request.bmw_instrument = true;
             request.display_index = Some(0);
             request.grant = Some(Arc::new(AtomicBool::new(true)));
             request.grant_since = Some(Instant::now() - if expired_show { BMW_FIRST_IDR_WINDOW } else { Duration::ZERO });
@@ -4235,7 +4468,6 @@ mod tests {
             while !SAMPLING.load(Ordering::Acquire) { tokio::task::yield_now().await; }
         }).await.unwrap();
         selection.send_modify(|request| {
-            request.bmw_instrument = true;
             request.display_index = Some(0);
             request.grant = Some(Arc::new(AtomicBool::new(true)));
             request.grant_since = Some(Instant::now() - Duration::from_millis(2_950));
@@ -4339,9 +4571,11 @@ mod tests {
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum ProbeExit {
-        NoShow, Stop, CardChanged, Reselected, Disconnect, DeclaredCanvas, Refresh, EarlyShowRefresh,
+        IdleBorrowShow, IdleBorrowStop,
+        TimeoutShow, IdleShow, IdleQueuedHint, IdleStop, IdleReselected, IdleDisconnect, IdleQueuedDisconnect, IdleVideoEof,
+        Stop, CardChanged, Reselected, Disconnect, DeclaredCanvas, Refresh, EarlyShowRefresh,
         EarlyShowRebindBeforeReply, EarlyShowRebindDuringConnect,
-        PromptShow, PromptStop, PromptDisconnect, BoundaryShow, BoundaryShowOptions, BoundaryAfterWrite, ShowDuringProbeSetup,
+        PromptShow, PromptStop, PromptDisconnect, BoundaryShow, BoundaryShowOptions, BoundaryFollowupOptions, BoundaryAfterWrite, ShowDuringProbeSetup,
         LateReplyAfterEarlyShow, StopDuringLateProbeSetup, FailedSocketAfterLateProbeSetup,
     }
 
@@ -4354,9 +4588,18 @@ mod tests {
             0,0,0,1,103,66,192,40,217,0,120,7,63,159,1,16,0,0,3,0,16,0,0,3,0,64,241,131,36,128,
             0,0,0,1,104,203,131,203,32,0,0,0,1,101,128,
         ];
-        struct ProbeMap { declared: bool, bound_card: Option<AtomicU64>, boundary: bool }
+        static IDLE_SAMPLES: AtomicUsize = AtomicUsize::new(0);
+        static IDLE_OPENS: AtomicUsize = AtomicUsize::new(0);
+        #[derive(Default)]
+        struct ProbeMap { declared: bool, bound_card: Option<AtomicU64>, boundary: bool, tagged: bool }
         impl MapSource for ProbeMap {
+            fn projected_route() -> Option<Option<u64>> { Some(Some(7)) }
             fn sample(&self, request: Sample) -> Option<Vec<u8>> {
+                if self.tagged {
+                    let tag = IDLE_SAMPLES.fetch_add(1, Ordering::AcqRel) as u8 + 1;
+                    if matches!(request, Sample::Next(false, _)) { return Some(vec![0,0,0,1,0x41,tag]); }
+                    return Some([SAMPLE, &[tag]].concat());
+                }
                 if self.boundary {
                     return Some(match request {
                         Sample::First(_) => {
@@ -4437,10 +4680,17 @@ mod tests {
         let prompt_stop = exit == ProbeExit::PromptStop;
         let new_overlays = exit == ProbeExit::BoundaryShowOptions;
         let show_after_write = exit == ProbeExit::BoundaryAfterWrite;
-        let boundary = exit == ProbeExit::BoundaryShow || new_overlays || show_after_write;
-        let continued = matches!(exit, ProbeExit::Stop | ProbeExit::Disconnect | ProbeExit::DeclaredCanvas | ProbeExit::Refresh);
+        let followup = exit == ProbeExit::BoundaryFollowupOptions;
+        let boundary = exit == ProbeExit::BoundaryShow || new_overlays || show_after_write || followup;
+        let idle_show = matches!(exit, ProbeExit::TimeoutShow | ProbeExit::IdleShow | ProbeExit::IdleQueuedHint | ProbeExit::IdleBorrowShow);
+        let continued = idle_show || matches!(exit, ProbeExit::Stop | ProbeExit::Disconnect | ProbeExit::DeclaredCanvas | ProbeExit::Refresh);
         let replace_map = exit == ProbeExit::CardChanged;
         let (mut f, _, _main, _peer) = fixture_with_live_main_display(true, BMW_IC_UUID, Offer::BmwInstrument).await;
+        let borrow_modes = matches!(exit, ProbeExit::IdleBorrowShow | ProbeExit::IdleBorrowStop).then(|| {
+            let modes = Arc::new(parking_lot::Mutex::new(crate::modes::Modes::initial()));
+            f.session.params.pipeline.lock().main_video_connection.as_mut().unwrap().resource_grant = Some((modes.clone(), 0));
+            modes
+        });
         static MAP_TCP_OPENING: AtomicBool = AtomicBool::new(false);
         static MAP_TCP_RESUME: AtomicBool = AtomicBool::new(false);
         if change_during_connect {
@@ -4523,7 +4773,7 @@ mod tests {
             let update = Value::dict(vec![("uuid", Value::str(BMW_IC_UUID)), ("viewAreaIndex", Value::int(1))]);
             assert_eq!(ingress.update_area(&update, Instant::now()), Some(true));
         }
-        let rx = ingress.attach_displays(vec![BMW_IC_UUID.into()], Instant::now(), Request::default());
+        let rx = ingress.attach(BMW_IC_UUID.into(), Instant::now(), Request::default());
         let selection = match &*ingress.state.lock() {
             IngressState::Active { request, .. } => request.clone(),
             _ => unreachable!(),
@@ -4549,18 +4799,25 @@ mod tests {
             SCENE.store(0, Ordering::Release);
             changing_map
         } else { ready_map };
-        let open = if exit == ProbeExit::Stop || show_during_probe_setup && !failed_late_socket {
+        let open = if idle_show {
+            IDLE_SAMPLES.store(0, Ordering::Release);
+            IDLE_OPENS.store(0, Ordering::Release);
+            |_: &Display, _, _| {
+                IDLE_OPENS.fetch_add(1, Ordering::AcqRel);
+                Some(ProbeMap { tagged: true, ..Default::default() })
+            }
+        } else if exit == ProbeExit::Stop || show_during_probe_setup && !failed_late_socket {
             OPENED.store(false, Ordering::Release);
             |_: &Display, _, _| {
                 assert!(!OPENED.swap(true, Ordering::AcqRel), "showUI must retain the probe encoder");
-                Some(ProbeMap { declared: false, bound_card: None, boundary: false })
+                Some(ProbeMap::default())
             }
         } else if declared {
             |d: &Display, _, _| {
                 assert!(!DECLARED_OPENED.swap(true, Ordering::AcqRel), "showUI must retain the declared-canvas encoder");
                 assert_eq!((d.width, d.height, d.encoder_fps), (96, 72, 5));
                 assert_eq!(d.safe, [4, 2, 88, 64], "the probe must open with the current receiver view");
-                Some(ProbeMap { declared: true, bound_card: None, boundary: false })
+                Some(ProbeMap { declared: true, ..Default::default() })
             }
         } else if refresh {
             REFRESH_OPENED.store(false, Ordering::Release);
@@ -4568,16 +4825,15 @@ mod tests {
                 assert!(!REFRESH_OPENED.swap(true, Ordering::AcqRel), "source refresh must keep the original encoder");
                 assert_eq!((display.width, display.height), (1920, 900));
                 assert_eq!(display.safe, BMW_SAFE);
-                Some(ProbeMap { declared: false, bound_card: Some(AtomicU64::new(card)), boundary: false })
+                Some(ProbeMap { bound_card: Some(AtomicU64::new(card)), ..Default::default() })
             }
         } else if boundary {
-            |_: &Display, _, _| Some(ProbeMap { declared: false, bound_card: None, boundary: true })
-        } else { |_: &Display, _, _| Some(ProbeMap { declared: false, bound_card: None, boundary: false }) };
+            |_: &Display, _, _| Some(ProbeMap { boundary: true, ..Default::default() })
+        } else { |_: &Display, _, _| Some(ProbeMap::default()) };
         if early_formal_show {
             selection.send_modify(|request| {
-                request.bmw_instrument = true;
                 request.display_index = Some(0);
-                assert!(Selection { received_at: Instant::now(), map_options: Some(0), bmw_root: false }.apply(request));
+                assert!(Selection { received_at: Instant::now(), map_options: Some(0) }.apply(request));
             });
         }
         let worker = tokio::spawn(run(displays, f.session.clone(), rx, open, map_status, None, true));
@@ -4594,11 +4850,7 @@ mod tests {
         assert_eq!(stream.get("uuid").and_then(Value::as_str), Some(BMW_IC_UUID));
         let connection = stream.get("streamConnectionID").and_then(Value::as_int).unwrap();
         let video = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let allocated = bplist::encode(&Value::dict(vec![("streams", Value::array(vec![Value::dict(vec![
-            ("type", Value::int(111)), ("uuid", Value::str(BMW_IC_UUID)),
-            ("streamConnectionID", Value::int(connection)),
-            ("dataPort", Value::int(i64::from(video.local_addr().unwrap().port()))),
-        ])]))]));
+        let allocated = instrument_allocation(BMW_IC_UUID, connection, &video);
         if prompt_show {
             assert!(timeout(Duration::from_millis(120), video.accept()).await.is_err(),
                 "an unanswered SETUP must not open the video socket");
@@ -4682,17 +4934,15 @@ mod tests {
         }
         if prompt_show || prompt_stop {
             selection.send_modify(|request| {
-                request.bmw_instrument = true;
                 request.display_index = Some(0);
-                assert!(Selection { received_at: Instant::now(), map_options: prompt_show.then_some(0), bmw_root: false }.apply(request));
+                assert!(Selection { received_at: Instant::now(), map_options: prompt_show.then_some(0) }.apply(request));
             });
         }
-        let select_at_boundary = || {
+        let select_at_boundary = |received_at| {
             selection.send_modify(|request| {
-                request.bmw_instrument = true;
                 request.display_index = Some(0);
                 let options = if new_overlays { map_url_options(BMW_MAP_URL).unwrap() } else { 0 };
-                assert!(Selection { received_at: Instant::now(), map_options: Some(options), bmw_root: false }.apply(request));
+                assert!(Selection { received_at, map_options: Some(options) }.apply(request));
             });
         };
         let key = airplay::stream_key(f.session.shared.as_ref().unwrap(), connection as u64);
@@ -4703,12 +4953,19 @@ mod tests {
             let mut body = vec![0; u32::from_le_bytes(header[..4].try_into().unwrap()) as usize];
             if boundary && opcode == 0 {
                 assert!(body.len() > 256 * 1024, "hold the probe IDR in flight with TCP backpressure");
-                if !show_after_write { select_at_boundary(); }
+                if !show_after_write { select_at_boundary(Instant::now()); }
             }
             timeout(Duration::from_secs(2), socket.read_exact(&mut body)).await.unwrap().unwrap();
             if show_after_write && opcode == 0 {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-                select_at_boundary();
+                // Model the control reader timestamp relative to the actual write,
+                // independently of test-runner scheduling and TCP receive latency.
+                let written = timeout(Duration::from_secs(2), async {
+                    loop {
+                        if let Some(&at) = selection.borrow().probe_written_at.get() { break at; }
+                        tokio::task::yield_now().await;
+                    }
+                }).await.unwrap();
+                select_at_boundary(written + PROBE_HANDOFF_GRACE);
             }
             if (declared || refresh) && opcode == 1 {
                 let w = f32::from_le_bytes(header[16..20].try_into().unwrap());
@@ -4728,11 +4985,25 @@ mod tests {
         if show_during_probe_setup {
             assert!(selection.borrow().first_idr_written.load(Ordering::Acquire));
             assert!(timeout(Duration::from_millis(100), f.car.read_u8()).await.is_err());
-        } else if !early_show && !new_overlays {
+        } else if !early_show && !boundary {
             // A live 5 fps IC can legitimately deliver its next frame after 200 ms.
             // Before showUI, the probe must still be the only frame.
-            let quiet_ms = if boundary || prompt_show { 100 } else { 250 };
+            let quiet_ms = if prompt_show { 100 } else { 250 };
             assert!(timeout(Duration::from_millis(quiet_ms), socket.read_u8()).await.is_err());
+        }
+        if followup {
+            timeout(Duration::from_secs(2), async {
+                while !selection.borrow().first_idr_written.load(Ordering::Acquire) {
+                    tokio::task::yield_now().await;
+                }
+            }).await.unwrap();
+            selection.send_modify(|request| {
+                let options = map_url_options(BMW_MAP_URL);
+                let show = Selection { received_at: Instant::now(), map_options: options };
+                assert!(show.apply(request));
+                let repeat = Selection { received_at: show.received_at + Duration::from_micros(1), ..show };
+                assert!(!repeat.apply(request));
+            });
         }
         if boundary {
             let mut header = [0; 128];
@@ -4745,16 +5016,104 @@ mod tests {
             let plain = crate::crypto::chacha_open(&key, &crate::crypto::nonce64(1), &body, &header).unwrap();
             assert_eq!(plain[4] & 31, 1, "the next frame must be a delta on the existing decoder, not a duplicate IDR");
         }
-        if !early_show && !prompt_show && !prompt_stop && !boundary && exit != ProbeExit::NoShow {
+        let probe_samples = IDLE_SAMPLES.load(Ordering::Acquire);
+        if borrow_modes.is_some() || matches!(exit, ProbeExit::IdleShow | ProbeExit::IdleQueuedHint | ProbeExit::IdleStop |
+            ProbeExit::IdleReselected | ProbeExit::IdleDisconnect | ProbeExit::IdleQueuedDisconnect | ProbeExit::IdleVideoEof) {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(2300)) => (),
+                _ = socket.read_u8() => panic!("waiting probe wrote video or closed TCP"),
+                _ = f.car.read_u8() => panic!("waiting probe retired the BMW allocation"),
+            }
+            if let Some(modes) = &borrow_modes {
+                assert!(modes.lock().change(&Value::dict(vec![("resources", Value::array(vec![Value::dict(vec![
+                    ("resourceID", Value::int(1)), ("transferType", Value::int(3)),
+                    ("transferPriority", Value::int(500)), ("unborrowConstraint", Value::int(1000)),
+                ])]))])));
+                f.session.owned.store(false, Ordering::Release);
+                f.session.params.pipeline.lock().main_video_connection = None;
+                selection.send_modify(|_| {});
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(150)) => (),
+                    _ = socket.read_u8() => panic!("borrow must hold the idle socket"),
+                    _ = f.car.read_u8() => panic!("borrow must not release type111"),
+                }
+            }
+            if exit == ProbeExit::IdleDisconnect {
+                tokio::time::pause();
+                for _ in 0..90 {
+                    tokio::time::advance(Duration::from_secs(1)).await;
+                    tokio::task::yield_now().await;
+                }
+                tokio::time::resume();
+                assert!(timeout(Duration::from_millis(100), f.car.read_u8()).await.is_err());
+                assert!(timeout(Duration::from_millis(100), socket.read_u8()).await.is_err());
+            }
+            if idle_show {
+                assert_eq!(IDLE_SAMPLES.load(Ordering::Acquire), probe_samples, "sampling must pause");
+            }
+        }
+        let control = f.session.control.clone();
+        let writer = if matches!(exit, ProbeExit::IdleQueuedHint | ProbeExit::IdleQueuedDisconnect) {
+            // An already configured IC can receive showUI on the event channel
+            // while a new navigation suggestion is queued behind a control write.
+            let guard = control.hold_writer_for_test().await;
+            let before = control.last_cseq_for_test();
+            let modes = Arc::new(parking_lot::Mutex::new(crate::modes::Modes::initial()));
+            control.bind_modes(modes.clone());
+            control.set_unclaimed_hud_route(Some(7), modes.lock().navigation_receiver_epoch());
+            selection.send_modify(|_| {});
+            timeout(Duration::from_secs(2), async {
+                while control.last_cseq_for_test() == before { tokio::task::yield_now().await; }
+            }).await.expect("the navigation hint must be waiting for the writer");
+            Some(guard)
+        } else { None };
+        if matches!(exit, ProbeExit::IdleDisconnect | ProbeExit::IdleQueuedDisconnect) {
+            control.close();
+            assert_eq!(timeout(Duration::from_secs(1), socket.read(&mut [0])).await.unwrap().unwrap(), 0);
+            timeout(Duration::from_secs(1), worker).await.unwrap().unwrap();
+            return;
+        }
+        if exit == ProbeExit::IdleVideoEof {
+            tokio::io::AsyncWriteExt::shutdown(&mut socket).await.unwrap();
+        } else if matches!(exit, ProbeExit::IdleStop | ProbeExit::IdleBorrowStop | ProbeExit::IdleReselected) {
+            let stop = Instant::now();
+            ingress.queue("stopUI", &command(BMW_IC_UUID, ""), stop, || true);
+            if exit == ProbeExit::IdleReselected {
+                ingress.queue("showUI", &command(BMW_IC_UUID, MAP_URL), stop + Duration::from_micros(1), || true);
+            }
+        } else if idle_show {
+            if exit == ProbeExit::TimeoutShow {
+                let sent = *selection.borrow().probe_written_at.get().unwrap();
+                tokio::time::sleep_until((sent + Duration::from_secs(2)).into()).await;
+            }
+            let show = Instant::now();
+            for at in [show, show + Duration::from_micros(1)] {
+                ingress.queue("showUI", &command(BMW_IC_UUID, MAP_URL), at, || true);
+            }
+            if let Some(modes) = borrow_modes {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(150)) => (),
+                    _ = socket.read_u8() => panic!("showUI must wait for the main sender"),
+                    _ = f.car.read_u8() => panic!("showUI must not rebuild type111"),
+                }
+                assert_eq!(IDLE_SAMPLES.load(Ordering::Acquire), probe_samples);
+                assert!(modes.lock().change(&Value::dict(vec![("resources", Value::array(vec![Value::dict(vec![
+                    ("resourceID", Value::int(1)), ("transferType", Value::int(4)),
+                ])]))])));
+                f.session.params.pipeline.lock().main_video_connection = Some(crate::pipeline::MainVideoConnection {
+                    id: 48, resource_grant: Some((modes, 2)),
+                });
+                f.session.owned.store(true, Ordering::Release);
+            }
+        } else if !early_show && !prompt_show && !prompt_stop && !boundary {
             if replace_map { REPLACED.store(true, Ordering::Release); }
             selection.send_modify(|request| {
-                request.bmw_instrument = true;
                 request.display_index = Some(0);
                 let now = Instant::now();
                 if exit == ProbeExit::Reselected {
-                    assert!(Selection { received_at: now, map_options: None, bmw_root: false }.apply(request));
+                    assert!(Selection { received_at: now, map_options: None }.apply(request));
                 }
-                assert!(Selection { received_at: now + Duration::from_micros(1), map_options: Some(0), bmw_root: false }.apply(request));
+                assert!(Selection { received_at: now + Duration::from_micros(1), map_options: Some(0) }.apply(request));
             });
         }
         if continued {
@@ -4768,7 +5127,15 @@ mod tests {
                 .expect("the continued frame must use the original stream ID and the next cipher nonce");
             let sample = if declared { DECLARED_SAMPLE } else if refresh { BMW_SAMPLE } else { SAMPLE };
             let nal = crate::screen::annexb_nals(sample).pop().unwrap();
-            if refresh {
+            if idle_show {
+                assert_eq!(IDLE_OPENS.load(Ordering::Acquire), 1);
+                assert_eq!(&plain[4..], [nal, &[probe_samples as u8 + 1]].concat(), "resume with a newly sampled IDR");
+                drop(writer);
+                let (header, body) = read_instrument_packet(&mut socket).await;
+                assert_eq!(header[4], 0);
+                let next = crate::crypto::chacha_open(&key, &crate::crypto::nonce64(2), &body, &header).unwrap();
+                assert_eq!(next[4] & 31, 1, "the repeated showUI must not trigger another IDR");
+            } else if refresh {
                 assert_eq!(&plain[4..], [nal, &[1, 1]].concat());
             } else if declared {
                 assert_eq!(&plain[4..], [nal, &[0]].concat());
@@ -4836,12 +5203,12 @@ mod tests {
                 return;
             }
             selection.send_modify(|request| {
-                assert!(Selection { received_at: Instant::now(), map_options: None, bmw_root: false }.apply(request));
+                assert!(Selection { received_at: Instant::now(), map_options: None }.apply(request));
             });
         }
         if prompt_show || boundary {
             selection.send_modify(|request| {
-                assert!(Selection { received_at: Instant::now(), map_options: None, bmw_root: false }.apply(request));
+                assert!(Selection { received_at: Instant::now(), map_options: None }.apply(request));
             });
         }
         let teardown = timeout(Duration::from_secs(3), read(&mut f.car)).await.unwrap();
@@ -4854,12 +5221,33 @@ mod tests {
         assert!(timeout(Duration::from_millis(100), socket.read_u8()).await.is_err());
         reply(&mut f.car, &teardown, 200, &[]).await;
         assert_eq!(timeout(Duration::from_secs(2), socket.read(&mut [0])).await.unwrap().unwrap(), 0);
-        if matches!(exit, ProbeExit::CardChanged | ProbeExit::Reselected) {
+        if matches!(exit, ProbeExit::CardChanged | ProbeExit::Reselected | ProbeExit::IdleReselected) {
             let setup = timeout(Duration::from_secs(2), read(&mut f.car)).await.unwrap();
             assert!(setup.first_line.starts_with("SETUP "));
             let body = bplist::parse(&setup.body).unwrap();
             let stream = setup_stream::select(&body, 111, false).unwrap();
-            assert_ne!(stream.get("streamConnectionID").and_then(Value::as_int), Some(connection));
+            let new_id = stream.get("streamConnectionID").and_then(Value::as_int).unwrap();
+            assert_ne!(new_id, connection);
+            if exit == ProbeExit::IdleReselected {
+                reply(&mut f.car, &setup, 200, &instrument_allocation(BMW_IC_UUID, new_id, &video)).await;
+                let (mut new_socket, _) = timeout(Duration::from_secs(2), video.accept()).await.unwrap().unwrap();
+                assert_eq!(read_instrument_packet(&mut new_socket).await.0[4], 1);
+                let grant_at = selection.borrow().grant_since.unwrap();
+                reply(&mut f.car, &teardown, 200, &[]).await;
+                ingress.queue("stopUI", &command(BMW_IC_UUID, ""), grant_at - Duration::from_micros(1), || true);
+                let key = airplay::stream_key(f.session.shared.as_ref().unwrap(), new_id as u64);
+                for nonce in 0..2 {
+                    let (header, body) = read_instrument_packet(&mut new_socket).await;
+                    assert_eq!(header[4], 0);
+                    let plain = crate::crypto::chacha_open(&key, &crate::crypto::nonce64(nonce), &body, &header).unwrap();
+                    if nonce == 0 { assert_eq!(plain[4] & 31, 5); }
+                }
+                assert!(selection.borrow().has_live_grant());
+                assert!(timeout(Duration::from_millis(150), f.car.read_u8()).await.is_err());
+                control.close();
+                timeout(Duration::from_secs(1), worker).await.unwrap().unwrap();
+                return;
+            }
             reply(&mut f.car, &setup, 503, &[]).await;
         }
         assert!(timeout(Duration::from_millis(150), f.car.read_u8()).await.is_err());
@@ -5219,14 +5607,81 @@ mod tests {
     }
 
     #[test]
-    fn a_root_show_requires_the_negotiated_bmw_instrument_and_valid_options() {
+    fn display_options_reject_invalid_known_flags_and_non_map_content() {
+        for query in ["showETA=maybe", "showCompass=no&showCompass=yes", "showETA=0&showETA=yes",
+                      "mapsPresentation=instructionCard", "mapsPresentation=map&mapsPresentation=instructioncard",
+                      "mapsPresentation=unknown", "mapsPresentation=instructioncard&vendor=a", "showCompass",
+                      "showSpeedLimit=yes&showSpeedLimit=no", "showETA=yes&"] {
+            let url = format!("{MAP_URL}?{query}");
+            assert_eq!(map_url_options(&url), None, "{url}");
+            assert_eq!(Selection::parse("showUI", &command(AUX, &url), Instant::now()).unwrap().1.map_options, None);
+        }
+    }
+
+    #[test]
+    fn instrument_urls_share_display_options_without_granting_card_content() {
+        for base in [INSTRUMENT_ROOT, MAP_URL] {
+            for (query, flags) in [
+                ("showETA=no&maneuverLayout=topAligned&showSpeedLimit=no", 12),
+                ("showCompass=1&showETA=YES&showSpeedLimit=0&vendor=next", 11),
+                ("showCompass=0&showETA=0&showSpeedLimit=1", 4),
+                ("showCompass=user&showETA=user&showSpeedLimit=user", 3),
+                ("mapsPresentation=anyContent&maneuverLayout=leftAligned", 0),
+                ("mapsPresentation=map&custom=1&custom=2", 0),
+            ] {
+                let url = format!("{base}?{query}");
+                assert_eq!(map_url_options(&url), Some(flags), "{url}");
+                let show = Selection::parse("showUI", &command(AUX, &url), Instant::now()).unwrap().1;
+                assert_eq!(show.map_options, Some(flags));
+            }
+        }
+        let now = Instant::now();
+        let (commands, rx) = test_commands(now);
+        let show = |ms, url| commands.handle_test_at("showUI", &command(AUX, url), now + Duration::from_millis(ms));
+        assert!(show(1, "maps:/car/instrumentcluster?showETA=yes&maneuverLayout=rightAligned"));
+        let grant = rx.borrow().grant.clone().unwrap();
+        assert!(show(2, "maps:/car/instrumentcluster/map?showETA=1&vendor=abc"));
+        assert!(Arc::ptr_eq(&grant, rx.borrow().grant.as_ref().unwrap()));
+        assert_eq!(rx.borrow().options_revision, 0);
+        assert!(show(3, "maps:/car/instrumentcluster?mapsPresentation=instructionCard"));
+        assert!(!grant.load(Ordering::Acquire));
+        assert!(show(4, "maps:/car/instrumentcluster/instructioncard?mapsPresentation=map"));
+        assert!(!rx.borrow().has_live_grant());
+    }
+
+    #[test]
+    fn instrument_urls_ignore_extensions_without_logging_them_or_suggesting_cards() {
+        let mut info = startup_info(None);
+        let Value::Dict(fields) = &mut info else { unreachable!() };
+        let root = "maps:/car/instrumentcluster?maneuverLayout=topAligned&private=secret";
+        fields.push((Value::str("altScreenSuggestUIURLs"), Value::array(vec![
+            Value::str("maps:/car/instrumentcluster?mapsPresentation=instructioncard"),
+            Value::str("maps:/car/instrumentcluster/instructioncard"), Value::str(root),
+        ])));
+        assert_eq!(Display::declared(&info).unwrap().suggest_urls, [root]);
+        assert!(!bmw_suggestion_list(&info).contains("secret"));
+    }
+
+    #[test]
+    fn probe_grace_includes_the_exact_boundary_only() {
+        let written = Instant::now();
+        let edge = written + PROBE_HANDOFF_GRACE;
+        assert!(probe_handoff(written, Some(written)));
+        assert!(probe_handoff(written, Some(edge)));
+        assert!(!probe_handoff(written, Some(edge + Duration::from_nanos(1))));
+        assert!(!probe_handoff(written, None));
+    }
+
+    #[test]
+    fn early_root_show_requires_the_negotiated_uuid_and_valid_options() {
         for bmw in [false, true] {
             let ingress = Ingress::default();
             let now = Instant::now();
-            ingress.queue("showUI", &command(BMW_IC_UUID, BMW_IC_URL), now, || true);
-            let requests = ingress.attach(BMW_IC_UUID.into(), now, Request { bmw_instrument: bmw, ..Default::default() });
-            assert_eq!(requests.borrow().has_live_grant(), bmw);
-            ingress.queue("showUI", &command(BMW_IC_UUID, "maps:/car/instrumentcluster?showETA=maybe"),
+            let id = if bmw { BMW_IC_UUID } else { AUX };
+            ingress.queue("showUI", &command(id, INSTRUMENT_ROOT), now, || true);
+            let requests = ingress.attach(id.into(), now, Request::default());
+            assert!(requests.borrow().has_live_grant());
+            ingress.queue("showUI", &command(id, "maps:/car/instrumentcluster?showETA=maybe"),
                 now + Duration::from_millis(1), || true);
             assert!(!requests.borrow().has_live_grant());
         }
@@ -5819,6 +6274,7 @@ mod tests {
             }
         }
         let (mut f, info, _main, _main_peer) = fixture_with_live_main(false).await;
+        f.session.params.pipeline.lock().control_trace_id = Some(f.session.control.trace_id());
         let video = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let allocated = bplist::encode(&Value::dict(vec![("streams", Value::array(vec![Value::dict(vec![
             ("type", Value::int(111)), ("uuid", Value::str(AUX)),
@@ -5848,6 +6304,7 @@ mod tests {
         let (mut peer, _) = timeout(Duration::from_secs(2), video.accept()).await.unwrap().unwrap();
         let (header, _) = read_instrument_packet(&mut peer).await;
         assert_eq!(header[4], 1);
+        let mut previous_feedback = std::sync::Weak::new();
         for (nonce, (card, scene)) in [(1, 1), (2, 1), (2, 2), (3, 2), (4, 2), (5, 2)].into_iter().enumerate() {
             if card == 5 {
                 CARWITH.store(true, Ordering::Release);
@@ -5887,6 +6344,16 @@ mod tests {
             let plain = crate::crypto::chacha_open(&key, &crate::crypto::nonce64(nonce as u64), &body, &header).unwrap();
             assert_eq!(plain[4] & 31, 5);
             assert_eq!(&plain[plain.len() - 2..], &[card as u8, scene as u8]);
+            let current = timeout(Duration::from_secs(1), async {
+                loop {
+                    let snapshot = f.session.params.pipeline.lock().instrument_video.clone();
+                    if snapshot.upgrade().is_some_and(|t| t.source == (card, scene)) { break snapshot; }
+                    tokio::task::yield_now().await;
+                }
+            }).await.unwrap();
+            assert!(!previous_feedback.ptr_eq(&current));
+            assert!(previous_feedback.upgrade().is_none());
+            previous_feedback = current;
         }
         assert_eq!(ENCODERS.load(Ordering::Acquire), 1);
         assert!(timeout(Duration::from_millis(40), f.car.read_u8()).await.is_err());
@@ -5896,6 +6363,7 @@ mod tests {
         assert!(commands.handle("stopUI", &command(AUX, "")));
         let teardown = timeout(Duration::from_secs(2), read(&mut f.car)).await.unwrap();
         assert_eq!(teardown.body, stream_body(AUX, None));
+        assert!(previous_feedback.upgrade().is_none());
         assert!(timeout(Duration::from_millis(40), peer.read_u8()).await.is_err());
         reply(&mut f.car, &teardown, 200, &[]).await;
         assert_eq!(timeout(Duration::from_secs(2), peer.read(&mut [0])).await.unwrap().unwrap(), 0);
@@ -6361,13 +6829,13 @@ mod tests {
     fn unselected_cluster_stop_is_scoped_to_the_suggested_panel() {
         let mut request = Request { suggestion_index: Some(1), ..Default::default() };
         let now = Instant::now();
-        let stop = Selection { received_at: now, map_options: None, bmw_root: false };
+        let stop = Selection { received_at: now, map_options: None };
         assert!(!stop.apply_to_display(0, &mut request));
         assert_eq!(request.selection, 0);
         assert!(stop.apply_to_display(1, &mut request));
         assert_eq!(request.selection, 1);
         assert_eq!(request.display_index, None);
-        let show = Selection { received_at: now + Duration::from_millis(1), map_options: Some(0), bmw_root: false };
+        let show = Selection { received_at: now + Duration::from_millis(1), map_options: Some(0) };
         assert!(show.apply_to_display(1, &mut request));
         assert!(request.has_live_grant());
     }
@@ -6528,6 +6996,8 @@ mod tests {
                 while sent < 128 * 1024 {
                     match socket.write(&[0x55; 4096]) {
                         Ok(n) if n > 0 => sent += n,
+                        // Android may interrupt a blocking send before the buffer fills.
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                         Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => break,
                         result => panic!("unexpected socket preload: {result:?}"),
                     }
@@ -7442,14 +7912,14 @@ mod tests {
         let mut suggestion = SuggestionState::default();
         let mut request = Request::default();
         let now = Instant::now();
-        assert!(Selection { bmw_root: false, received_at: now, map_options: Some(0) }.apply_to_display(0, &mut request));
+        assert!(Selection { received_at: now, map_options: Some(0) }.apply_to_display(0, &mut request));
         suggestion.observe(&request, ready_map(), None);
         let cleanup = Cleanup::new(RetiredStream { connection: 123, late_setup: None,
             recover_after_timeout: false, sender_until_teardown: None }, 0, Some(0), request.show_revision, 1);
-        assert!(Selection { bmw_root: false, received_at: now + Duration::from_millis(1), map_options: Some(1) }.apply_to_display(1, &mut request));
+        assert!(Selection { received_at: now + Duration::from_millis(1), map_options: Some(1) }.apply_to_display(1, &mut request));
         assert!(suggestion.needs_update(&request));
         suggestion.observe(&request, MapStatus { round: 1, ..ready_map() }, Some(&cleanup));
-        assert!(Selection { bmw_root: false, received_at: now + Duration::from_millis(2), map_options: None }.apply(&mut request));
+        assert!(Selection { received_at: now + Duration::from_millis(2), map_options: None }.apply(&mut request));
         suggestion.observe(&request, MapStatus { round: 2, ..ready_map() }, Some(&cleanup));
         assert_eq!(suggestion.suggested_round, Some(1));
     }
@@ -7711,7 +8181,7 @@ mod tests {
         }
         let mut f = Fixture::new(crate::modes::Modes::initial()).await;
         let display = Display { width:64, height:48, safe:[0,0,64,48], background:[0,0,64,48],
-            view_areas:Vec::new(), initial_appearance:(None, None), uuid:AUX.into(), encoder_fps:2, declared_max_fps:None, initial_map:None, suggest_urls:Vec::new(), bmw_instrument:false };
+            view_areas:Vec::new(), initial_appearance:(None, None), uuid:AUX.into(), encoder_fps:2, declared_max_fps:None, initial_map:None, initial_other_content:false, suggest_urls:Vec::new(), bmw_instrument:false };
         let (commands, rx) = test_commands(Instant::now());
         let worker = tokio::spawn(run(vec![display], f.session.clone(), rx, |_, _, _| Some(FixtureMap), ready_map, None, false));
         let request = command(AUX,MAP_URL);
@@ -7767,7 +8237,7 @@ mod tests {
         use tokio::{io::AsyncReadExt, net::{TcpListener, TcpStream}};
         let sample = SAMPLE;
         let display = Display { width:64, height:48, safe:[0,0,64,48], background:[0,0,64,48],
-            view_areas:Vec::new(), initial_appearance:(None, None), uuid:AUX.into(), encoder_fps:2, declared_max_fps:None, initial_map:None, suggest_urls:Vec::new(), bmw_instrument:false };
+            view_areas:Vec::new(), initial_appearance:(None, None), uuid:AUX.into(), encoder_fps:2, declared_max_fps:None, initial_map:None, initial_other_content:false, suggest_urls:Vec::new(), bmw_instrument:false };
         assert!(first_idr(sample, &display));
         assert!(!first_idr(sample, &aux()));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -7986,7 +8456,7 @@ mod tests {
             ("showUI", AUX, MAP_URL, true),
             ("showUI", AUX, "maps:/car/instrumentcluster/instructioncard", false),
             ("showUI", AUX, MAP_URL, true),
-            ("showUI", AUX, BMW_IC_URL, false),
+            ("showUI", AUX, INSTRUMENT_ROOT, true),
             ("showUI", AUX, MAP_URL, true),
             ("stopUI", AUX, "", false),
         ].into_iter().enumerate() {
@@ -8002,10 +8472,10 @@ mod tests {
     fn bmw_info_keeps_wire_order_and_known_options_in_diagnostics() {
         let info = Value::dict(vec![("altScreenSuggestUIURLs", Value::array(vec![
             Value::str(BMW_MAP_URL), Value::str("stage:/private?key=secret"),
-            Value::str(BMW_IC_URL), Value::str(BMW_MAP_URL),
+            Value::str(INSTRUMENT_ROOT), Value::str(BMW_MAP_URL),
         ]))]);
         assert_eq!(bmw_suggestion_list(&info),
-            format!("count=4 first=[{BMW_MAP_URL:?}, \"<other_url>\", {BMW_IC_URL:?}, {BMW_MAP_URL:?}]"));
+            format!("count=4 first=[{BMW_MAP_URL:?}, \"<other_url>\", {INSTRUMENT_ROOT:?}, {BMW_MAP_URL:?}]"));
     }
 
     #[test]
@@ -8022,7 +8492,7 @@ mod tests {
         let displays = Offer::BmwInstrument.resolve(&info, &reply).unwrap();
         assert_eq!(displays.len(), 1);
         assert!(same_uuid(&displays[0].uuid, BMW_IC_UUID));
-        assert_eq!(displays[0].suggest_urls, [BMW_IC_URL, MAP_URL]);
+        assert_eq!(displays[0].suggest_urls, [INSTRUMENT_ROOT, MAP_URL]);
         let mut explicit = info.clone();
         let Value::Dict(fields) = &mut explicit else { unreachable!() };
         fields.push((Value::str("altScreenSuggestUIURLs"), Value::array(vec![])));
@@ -8032,8 +8502,8 @@ mod tests {
         assert_eq!(Offer::BmwInstrument.resolve(&explicit, &reply).unwrap()[0].suggest_urls, [MAP_URL]);
         let Value::Dict(fields) = &mut explicit else { unreachable!() };
         fields.last_mut().unwrap().1 = Value::array(vec![Value::str(MAP_URL), Value::str("stage:/"),
-            Value::str(BMW_IC_URL)]);
-        assert_eq!(Offer::BmwInstrument.resolve(&explicit, &reply).unwrap()[0].suggest_urls, [MAP_URL, BMW_IC_URL]);
+            Value::str(INSTRUMENT_ROOT)]);
+        assert_eq!(Offer::BmwInstrument.resolve(&explicit, &reply).unwrap()[0].suggest_urls, [MAP_URL, INSTRUMENT_ROOT]);
         let ingress = Ingress::default();
         let since = Instant::now();
         let rx = ingress.attach_displays(vec![displays[0].uuid.clone()], since, Request::default());

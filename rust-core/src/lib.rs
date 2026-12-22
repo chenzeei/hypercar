@@ -23,6 +23,7 @@ mod audio_metrics;
 mod realtime_flush;
 mod audio_pacing;
 mod media_log;
+mod async_logger;
 mod audio_resample;
 mod aac;
 mod opus;
@@ -34,6 +35,7 @@ mod mic_probe;
 mod call_aac_eld;
 mod navigation_eld;
 mod call_audio;
+mod call_mute;
 mod audio_resource;
 mod bplist;
 mod consumer_hid;
@@ -103,12 +105,12 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeCallAud
 
 #[no_mangle]
 pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeOfferCallAudio(
-    _env: JNIEnv, _class: JClass, token: jlong, attempt: jlong, rate: jint, fd: jint,
+    _env: JNIEnv, _class: JClass, token: jlong, attempt: jlong, rate: jint, fd: jint, mute_compat: jboolean,
 ) -> jboolean {
     if fd < 0 { return JNI_FALSE; }
     // The Java side detaches this FD even for offers from a retired engine.
     let socket = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) };
-    if call_audio::offer(token, attempt, rate as u32, socket) { JNI_TRUE } else { JNI_FALSE }
+    if call_audio::offer_with_policy(token, attempt, rate as u32, socket, mute_compat == JNI_TRUE) { JNI_TRUE } else { JNI_FALSE }
 }
 
 #[cfg(target_os = "android")]
@@ -881,18 +883,16 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeInitLog
 ) {
     *JAVA_VM.write() = Some(env.get_java_vm().expect("JavaVM 获取失败"));
     *TRANSCODER_BRIDGE.write()=env.new_global_ref(bridge).ok();
-    android_logger::init_once(
-        android_logger::Config::default()
-            .with_max_level(log::LevelFilter::Info)
-            .with_tag("HyperCar-Core"),
-    );
+    // logcat 写会阻塞，统一交给 async_logger 的工作线程；实时回路只入队。
+    async_logger::init();
     media_log::init();
     // 崩溃取证：默认 panic hook 写 stderr，Android 应用进程的 stderr 基本看不到。
     // 换成打到 logcat（tag HyperCar-Core）后，App 侧用 Shizuku 跑 `logcat -s HyperCar-Core`
     // 就能把「哪一行 panic 的」抓进导出日志（现场 2026-10-23 20:30 崩得无声无息）。
-    // 这里只用 `log`（liblog），不碰 JNI——panic 钩子里调 JNI 有死锁风险。
+    // 这里只用 liblog，不碰 JNI——panic 钩子里调 JNI 有死锁风险。
+    // 进程马上要没了，不能等队列：直接同步写一行。
     std::panic::set_hook(Box::new(|info| {
-        log::error!("PANIC: {info}");
+        async_logger::write_now(log::Level::Error, &format!("PANIC: {info}"));
     }));
     log::info!("HyperCar Rust 核心层已初始化（协商下沉版）");
 }
@@ -1001,6 +1001,13 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeCarWith
     _env: JNIEnv, _class: JClass, owner: jlong, ticket: jlong,
 ) -> jboolean {
     jboolean::from(carwith_source::reopen_ticket_is_current(owner as u64, ticket as u64))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeSystemListenerRefused(
+    _env: JNIEnv, _class: JClass, owner: jlong, ticket: jlong,
+) -> jboolean {
+    jboolean::from(carwith_source::system_listener_refused(owner as u64, ticket as u64))
 }
 
 #[no_mangle]
@@ -1553,6 +1560,18 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeSendVoi
     } else { JNI_FALSE }
 }
 #[no_mangle]
+pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeSendTrackKey(
+    _env: JNIEnv, _class: JClass, token: jlong, usage: jint, wifi_iap2: jboolean, received_nanos: jlong,
+) -> jboolean {
+    let now = std::time::Instant::now();
+    let Some(at) = media_key::skip::receipt(received_nanos as u64, timing::monotonic_nanos(), now)
+        else { return JNI_FALSE; };
+    if ENGINE.lock().as_ref().is_some_and(|h| !h.shutdown.requested() &&
+        h.voice_input.send_skip(token as u64, usage as u32, wifi_iap2 != JNI_FALSE, at)) {
+        JNI_TRUE
+    } else { JNI_FALSE }
+}
+#[no_mangle]
 pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeSendPhoneKey(
     _env: JNIEnv, _class: JClass, token: jlong, usage: jint,
 ) -> jboolean {
@@ -1595,12 +1614,12 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeCancelM
 }
 
 #[no_mangle]
-pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeToggleSelfVoice(
-    _env: JNIEnv, _class: JClass, owner: jlong,
+pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeStartSelfVoice(
+    _env: JNIEnv, _class: JClass, owner: jlong, token: jlong,
 ) -> jboolean {
-    if owner > 0 && ENGINE.lock().as_ref().is_some_and(|h|
+    if owner > 0 && token > 0 && ENGINE.lock().as_ref().is_some_and(|h|
         owns_self_rendered_video(h.voice_input.token, owner, h.shutdown.requested()) &&
-        h.source_tx.send(engine::SourceEvent::ToggleSelfVoice).is_ok()) {
+        h.source_tx.send(engine::SourceEvent::StartSelfVoice(owner as u64, token as u64)).is_ok()) {
         JNI_TRUE
     } else { JNI_FALSE }
 }

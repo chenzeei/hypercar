@@ -208,6 +208,11 @@ internal class LocalCallMute(
     val restoration = CallOutputRestoration(isMuted, { setMuted(false) }, ::finishRestore)
 
     fun confirm(validUntil: Long, authorize: () -> Boolean) {
+        // Binder reads may return after the watchdog has already restored this mute.
+        val observedGeneration = synchronized(this) {
+            if (retiring || restoreRequested || suppressed) return
+            muteGeneration
+        }
         val now = elapsed()
         if (validUntil <= now || validUntil - now > LEASE_MS || !authorize()) return
         if (!onHandset()) {
@@ -217,7 +222,7 @@ internal class LocalCallMute(
         expire()
         val muted = runCatching(isMuted).getOrNull()
         val ownedGeneration = synchronized(this) {
-            if (retiring || restoreRequested || suppressed) return
+            if (muteGeneration != observedGeneration || retiring || restoreRequested || suppressed) return
             if (ownsMute) {
                 if (muted == false) {
                     suppressed = true
@@ -362,6 +367,7 @@ internal class LocalCallMute(
         val cleared = current && persist(CallOutputJournal.State.CLEAR)
         synchronized(this) {
             if (cleared && muteGeneration == generation) {
+                muteGeneration++
                 ownsMute = false
                 restoreRequested = false
                 restoreUntil = null
@@ -641,6 +647,20 @@ internal fun callUplinkPrimeFrames(rate: Int, startThresholdFrames: Int, bufferF
     return maxOf(rate / 50, startThresholdFrames).coerceAtMost(minOf(bufferFrames, startupBudgetFrames))
 }
 
+// The first message is length-prefixed and must remain a single short capture.
+// After READY, drain only already available PCM when the read took less than
+// half a normal capture period. Rust owns the single backlog/drop decision.
+internal inline fun readCallDownlink(
+    ready: Boolean, rate: Int, frameBytes: Int, capacity: Int,
+    elapsedNs: () -> Long, read: (offset: Int, size: Int, mode: Int) -> Int,
+): Int {
+    val start = elapsedNs()
+    val count = read(0, frameBytes, AudioRecord.READ_BLOCKING)
+    if (!ready || count != frameBytes || elapsedNs() - start >= frameBytes * 250_000_000L / rate) return count
+    val extra = read(count, capacity - count, AudioRecord.READ_NON_BLOCKING)
+    return if (extra < 0) extra else count + extra
+}
+
 /** Live PSTN downlink/extraction and uplink/injection owned by the authorized shell service. */
 internal class ShellCallAudio(
     private val callIdentity: ShellCallIdentity,
@@ -769,12 +789,15 @@ internal class ShellCallAudio(
     }
 
     private fun canRestoreCallOutput(scope: CallOutputRecoveryScope, confirmed: Boolean, manager: AudioManager): Boolean {
-        val mode = manager.mode
+        val before = session
         val pid = scope.telecomPid?.let { ShellCallIdentity.recoveryTelecomPid() }
         if (scope.telecomPid != null && pid != scope.telecomPid) return false
-        val call = ShellCallIdentity.recoveryCallNumber() ?: return false
-        return scope.allows(SystemClock.elapsedRealtime(), call, confirmed, pid) &&
-            mode == if (call == ShellCallIdentity.NO_RECOVERY_CALL) AudioManager.MODE_NORMAL else AudioManager.MODE_IN_CALL
+        val call = callIdentity.checkedRecoveryCall {
+            val reported = ShellCallIdentity.recoveryCallNumber() ?: return@checkedRecoveryCall null
+            val expected = if (reported == ShellCallIdentity.NO_RECOVERY_CALL) AudioManager.MODE_NORMAL else AudioManager.MODE_IN_CALL
+            reported.takeIf { manager.mode == expected }
+        } ?: return false
+        return session === before && scope.allows(SystemClock.elapsedRealtime(), call, confirmed, pid)
     }
 
     fun hasActiveResources(): Boolean = session != null || outputWatchdogRunning.get() ||
@@ -979,6 +1002,7 @@ internal class ShellCallAudio(
             stage = "validate endpoints"
             trace("route format token=$token offer=$offer record_state=${downlink.state} record_rate=${downlink.sampleRate} " +
                 "record_mask=0x${downlink.channelConfiguration.toString(16)} record_encoding=${downlink.audioFormat} " +
+                "record_buffer_frames=${downlink.bufferSizeInFrames} " +
                 "track_state=${uplink.state} track_rate=${uplink.sampleRate} " +
                 "track_mask=0x${uplink.channelConfiguration.toString(16)} track_encoding=${uplink.audioFormat}")
             check(downlink.state == AudioRecord.STATE_INITIALIZED && uplink.state == AudioTrack.STATE_INITIALIZED)
@@ -989,7 +1013,11 @@ internal class ShellCallAudio(
             stage = "attach endpoints"
             val pair = ParcelFileDescriptor.createSocketPair()
             sockets = pair
-            val ownerDeath = IBinder.DeathRecipient { close(token, "owner_disconnected") }
+            val ownerDeath = IBinder.DeathRecipient {
+                synchronized(this) {
+                    session?.takeIf { it.socket === pair[0] }?.let { close(it, "owner_disconnected") }
+                }
+            }
             death = ownerDeath
             owner.linkToDeath(ownerDeath, 0)
             check(owner.isBinderAlive && safeCall())
@@ -1056,7 +1084,7 @@ internal class ShellCallAudio(
             Log.i("HyperCar", "CALL-AUDIO: shell endpoints ready rate=$rate")
             pair[1]
         } catch (error: Exception) {
-            close(token)
+            close(token, offer)
             death?.let { runCatching { owner.unlinkToDeath(it, 0) } }
             runCatching { record?.release() }
             runCatching { track?.release() }
@@ -1156,12 +1184,15 @@ internal class ShellCallAudio(
         Thread({
             var reason = "downlink_call_no_longer_eligible"
             try {
+                runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO) }
                 val writable = arrayOf(StructPollfd().apply { this.fd = fd; events = OsConstants.POLLOUT.toShort() })
                 val frames = if (rate >= 44100) 352 else rate / 50
-                val buffer = ByteArray(frames * 2)
+                val buffer = ByteArray(rate * 160 / 1000 * 2)
                 var ready = false
                 while (active.endpoint.isLive()) {
-                    val count = active.record.read(buffer, 0, buffer.size, AudioRecord.READ_BLOCKING)
+                    val count = readCallDownlink(ready, rate, frames * 2, buffer.size, System::nanoTime) { offset, size, mode ->
+                        active.record.read(buffer, offset, size, mode)
+                    }
                     if (count <= 0 || count % 2 != 0) {
                         reason = "downlink_read_$count"
                         break
@@ -1276,8 +1307,8 @@ internal class ShellCallAudio(
     }
 
     @Synchronized
-    fun close(token: Long, reason: String = "controller_closed") {
-        session?.takeIf { it.token == token }?.let { close(it, reason) }
+    fun close(token: Long, offer: Long) {
+        session?.takeIf { it.token == token && it.offer == offer }?.let { close(it, "controller_closed") }
     }
 
     @Synchronized

@@ -879,12 +879,43 @@ impl FeedbackTrace {
 }
 
 fn unique_stream(streams: &[Value], target: ClockTarget) -> Option<&Value> {
+    unique_stream_id(streams, target.stream_type, target.stream_id)
+}
+
+fn unique_stream_id(streams: &[Value], kind: i64, id: i64) -> Option<&Value> {
     let mut matches = streams.iter().filter(|stream| {
-        stream.get("type").and_then(Value::as_int) == Some(target.stream_type) &&
-            stream.get("streamConnectionID").and_then(Value::as_int) == Some(target.stream_id)
+        stream.get("type").and_then(Value::as_int) == Some(kind) &&
+            stream.get("streamConnectionID").and_then(Value::as_int) == Some(id)
     });
     let stream = matches.next()?;
     matches.next().is_none().then_some(stream)
+}
+
+pub(crate) fn call_sample(streams: &[Value], stream_id: i64, rate: u32, format: i64) -> Option<u32> {
+    let row = unique_stream_id(streams, 100, stream_id)?;
+    if row.get("audioType").is_some_and(|v| v.as_str() != Some("telephony")) ||
+        row.get("audioFormat").is_some_and(|v| v.as_int() != Some(format)) ||
+        row.get("status").is_some_and(|v| v.as_int() != Some(0)) ||
+        !call_rate_matches(row, rate) {
+        return None;
+    }
+    feedback_sample_time(row)
+}
+
+// R14G17 /feedback reports a moving DAC clock estimate, not the SETUP
+// format. Allow 1000 ppm here only. Both aliases must agree with the offer.
+fn call_rate_matches(row: &Value, rate: u32) -> bool {
+    let nominal = f64::from(rate);
+    let tolerance = nominal / 1000.0;
+    let allowed = nominal - tolerance..=nominal + tolerance;
+    let mut found = false;
+    for value in ["sr", "sampleRate"].into_iter().filter_map(|key| row.get(key)) {
+        if !rate_number(value).is_some_and(|v| allowed.contains(&v)) {
+            return false;
+        }
+        found = true;
+    }
+    found
 }
 
 fn rate_number(value: &Value) -> Option<f64> {

@@ -59,7 +59,7 @@ object CarUiCaster {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     @Volatile private var touchListener: CastTouchListener? = null
 
-    private var caster: SpikeCaster? = null
+    @Volatile private var caster: SpikeCaster? = null
     @Volatile private var displayId = -1
     private var shellHomeDisplayId = -1
     @Volatile private var privateHome: CarHomePresentation? = null
@@ -68,8 +68,8 @@ object CarUiCaster {
     private var cpuLock: PowerManager.WakeLock? = null
     @Volatile private var independentFrameSink: ((ByteArray, Long, Int) -> Unit)? = null
     @Volatile private var independentPageChanged: (() -> Unit)? = null
-    private val yadeaTouchGesture = CarTouchGesture()
-    @Volatile private var independentAudioSink: ((ShortArray, Int, Int) -> Unit)? = null
+    private val independentTouchGesture = CarTouchGesture()
+    @Volatile private var independentAudioSink: ((ShortArray, Int, Int, Long) -> Unit)? = null
 
     @Volatile
     var running: Boolean = false
@@ -78,9 +78,10 @@ object CarUiCaster {
         private set
 
     val currentDisplayId: Int get() = displayId
-    internal val isYadeaSource: Boolean get() = independentFrameSink != null
+    internal val usesIndependentOutput: Boolean get() = independentFrameSink != null
 
     private val lifecycle = SessionResourceLifecycle()
+    internal val homeRelaunches = HomeRelaunchGate<CarHomeWindow>()
     private enum class RecoveryResult { SKIPPED, FAILED, REBUILT }
     private data class ActivitySample(
         val displayId: Int, val sampledForMs: Long, val uptime: Long, val state: String,
@@ -98,6 +99,40 @@ object CarUiCaster {
         } ?: "会话已停止，取消界面启动"
     }
 
+    @Volatile private var browserOwner: Any? = null
+    internal val browserMusicActive get() = browserOwner != null && running
+
+    internal suspend fun startBrowser(
+        owner: Any, context: Context, onVideo: (ByteArray, Long, Int) -> Unit,
+        onAudio: (ShortArray, Int, Int, Long) -> Unit, onPageChanged: () -> Unit, current: () -> Boolean,
+    ) {
+        val ticket = lifecycle.ticket()
+        lifecycle.start(ticket, current, { stopLocked() }) {
+            check(!running && !usesIndependentOutput)
+            browserOwner = owner
+            independentFrameSink = onVideo
+            independentAudioSink = onAudio
+            independentPageChanged = onPageChanged
+            startLocked(context.applicationContext, ticket, 0) { lifecycle.isCurrent(ticket) && current() }
+        }
+        check(current() && browserOwner === owner && running)
+    }
+
+    internal suspend fun stopBrowser(owner: Any) {
+        if (browserOwner !== owner) return
+        val retired = lifecycle.retire()
+        try {
+            // Suspend projection only. Releasing MapPreview here would force-stop navigation.
+            lifecycle.stop(retired) { stopLocked() }
+        } finally {
+            independentFrameSink = null
+            independentPageChanged = null
+            independentAudioSink = null
+            browserOwner = null
+            main.post { independentTouchGesture.cancelIfRetired() }
+        }
+    }
+
     suspend fun startForYadea(
         context: Context,
         onVideo: (ByteArray, Long, Int) -> Unit,
@@ -106,7 +141,7 @@ object CarUiCaster {
     ): String {
         independentPageChanged = onPageChanged
         independentFrameSink = onVideo
-        independentAudioSink = onAudio
+        independentAudioSink = { pcm, rate, channels, _ -> onAudio(pcm, rate, channels) }
         val result = start(context) { io.github.hypercar.session.HyperCarRepo.yadeaSourceOwned }
         if (!running) {
             independentFrameSink = null
@@ -125,16 +160,17 @@ object CarUiCaster {
         independentFrameSink = null
         independentAudioSink = null
         independentPageChanged = null
-        main.post { yadeaTouchGesture.cancelIfRetired() }
+        main.post { independentTouchGesture.cancelIfRetired() }
     }
 
-    internal fun yadeaVideoPageChanged() {
+    internal fun independentVideoPageChanged() {
         independentPageChanged?.invoke()
     }
 
-    internal fun offerYadeaVideo(data: ByteArray, ptsUs: Long, codec: io.github.hypercar.settings.VideoCodec) {
-        independentFrameSink?.invoke(data, ptsUs, codec.wireId)
-    }
+    internal fun independentOutput(): ((ByteArray, Long, io.github.hypercar.settings.VideoCodec) -> Unit)? =
+        independentFrameSink?.let { sink ->
+            { data, pts, codec -> if (sink === independentFrameSink) sink(data, pts, codec.wireId) }
+        }
 
     internal fun yadeaCanvasSize(): Pair<Int, Int> = width to height
 
@@ -144,9 +180,9 @@ object CarUiCaster {
         val app = context.applicationContext
         val ticket = lifecycle.ticket()
         fun active() = lifecycle.isCurrent(ticket) && current()
-        suspend fun stopForRecovery(keepAudio: Boolean = false) {
+        suspend fun stopForRecovery(keepAudio: Boolean = false, mapStopped: Boolean = false) {
             if (active()) onVideoStatus(null, false)
-            stopLocked(keepAudio, preserveAudioRecovery = true)
+            stopLocked(keepAudio, preserveAudioRecovery = true, mapStopped = mapStopped)
         }
         val power = app.getSystemService(PowerManager::class.java)
         val keyguard = app.getSystemService(KeyguardManager::class.java)
@@ -180,6 +216,17 @@ object CarUiCaster {
         var recovery: Deferred<RecoveryResult>? = null
         var frameRecovery = false
         val watchdog = CarUiFrameWatchdog()
+        val firstFrame = FirstVideoFrameWatchdog()
+        data class FirstOutput(val generation: Long, val rebuilds: Long, val page: CarTouchPage.Stamp,
+                               val request: Any, val binding: Any, val observed: Long, val target: Any?,
+                               val displayState: Int?)
+        var previousSourcePower: Int? = null
+        val missingHome = MissingHomeCheck()
+        val lockedFrames = LockedProjectionProbe(scope, main)
+        val edgeWindow = EdgeProbeWindow()
+        var edgeSample: kotlinx.coroutines.Job? = null
+        val monitor = coroutineContext[kotlinx.coroutines.Job]!!
+        var relaunch: kotlinx.coroutines.Job? = null
         var lastSnapshot: PipelineDiagnostics? = null
         val snapshotAt = AtomicLong()
         fun videoOnline(pipeline: PipelineDiagnostics, now: Long): Boolean =
@@ -334,10 +381,10 @@ object CarUiCaster {
                 val uptime = SystemClock.uptimeMillis()
                 if (!active()) break
                 val unlocked = phoneUnlocked()
-                var observedCycle = MapController.screenCycle
-                if (previousUnlocked?.let { it != unlocked } == true && observedCycle == observedScreenCycle) {
-                    observedCycle = recordScreenChange()
-                }
+                val cycle = MapController.screenCycle
+                val observedCycle = if (previousUnlocked?.let { it != unlocked } == true && cycle == observedScreenCycle) {
+                    recordScreenChange()
+                } else cycle
                 previousUnlocked = unlocked
                 val screenCycleChanged = observedCycle != observedScreenCycle
                 val outputChanged = output !== observedOutput || screenCycleChanged
@@ -357,22 +404,33 @@ object CarUiCaster {
                 MapController.updateMapPhoneLock(!unlocked, screenCycleChanged)
                 // Try the actual attached outputs before latching the lock fallback. Never power
                 // a parked display, private Presentation, or a different UserService's display.
-                if ((keyguardShowing || interactive == false) && running && mainAlive && userService != null &&
+                // Some ROMs leave the virtual displays OFF after the handset has unlocked.
+                val mapPowerState = map?.let { displays?.getDisplay(it.id)?.state }
+                unlockRecovery.observePower(uptime, mapPowerState == Display.STATE_OFF, mapPowerState == Display.STATE_ON)
+                output?.surfaceRebind?.observePower(uptime, mapPowerState == Display.STATE_ON, observedCycle)
+                if (running && mainAlive && userService != null &&
                     displayService === userService && displays != null && recovery == null) {
                     fun stillCurrent() = active() && running && displayId == id && displayService === userService &&
                         MapController.screenCycle == observedCycle && ShizukuTools.isReady &&
-                        SpikeShell.userServiceBinder === userService &&
-                        (keyguard?.isKeyguardLocked == true || power?.isInteractive == false)
-                    fun requestPower(target: Int) = SpikeShell.restoreProjectionDisplayPower(userService, target)
+                        SpikeShell.userServiceBinder === userService
+                    fun homeCurrent() = privateHome == null && shellHomeDisplayId == id && stillCurrent()
+                    fun mapCurrent() = MapPreview.currentProjectionOutput() === output && stillCurrent()
                     val homeResult = if (privateHome == null) homePower.restoreIfOff(id, observedCycle,
-                        { display?.state }, { privateHome == null && stillCurrent() }, ::requestPower) else null
+                        { displays.getDisplay(id)?.state }, ::homeCurrent) {
+                        SpikeShell.restoreProjectionDisplayPower(userService, it, ::homeCurrent)
+                    } else null
                     val mapResult = if (map != null && output?.display === map) mapPower.restoreIfOff(map.id, observedCycle,
-                        { displays.getDisplay(map.id)?.state },
-                        { MapPreview.currentProjectionOutput() === output && stillCurrent() }, ::requestPower) else null
-                    if (homeResult != null) log("event=projection_power role=home $homeResult")
-                    if (mapResult != null) log("event=projection_power role=map $mapResult")
+                        { displays.getDisplay(map.id)?.state }, ::mapCurrent) {
+                        SpikeShell.restoreProjectionDisplayPower(userService, it, ::mapCurrent)
+                    } else null
+                    if (homeResult != null) log("event=projection_power role=home $homeResult $lockState")
+                    if (mapResult != null) log("event=projection_power role=map $mapResult $lockState")
                     // Re-sample state and window evidence after a power transition.
-                    if (homeResult != null || mapResult != null || MapController.screenCycle != observedCycle) continue
+                    if (homeResult != null || mapResult != null || MapController.screenCycle != observedCycle) {
+                        watchdog.powerChanged(SystemClock.elapsedRealtime())
+                        firstFrame.observe(now, null, 0, 0)
+                        continue
+                    }
                 }
                 val mapRecoveryTarget = MapController.recoveryTarget()
                 var readyToRestore = false
@@ -412,19 +470,33 @@ object CarUiCaster {
                     retryRequest = requestedRetry
                     unlockRecovery.retryNow(uptime)
                 }
+                val cardFrame = MapPreview.lastCardFrameAtMs()
                 val action = unlockRecovery.next(uptime, unlocked, MapController.mapPausedForLock,
-                    visible = mapRecoveryTarget != null, ready = readyToRestore, screenCycle = observedCycle, target = mapRecoveryTarget)
-                if (action != null && MapController.recoverMapAfterUnlock(action) {
+                    visible = mapRecoveryTarget != null, ready = readyToRestore, screenCycle = observedCycle,
+                    target = mapRecoveryTarget, frameAt = cardFrame)
+                if (action != null && MapController.recoverMapAfterUnlock(action, canStart = {
+                        MapPreview.currentProjectionOutput() === output && MapPreview.diagnosticDisplay() === map &&
+                            map?.let { displays?.getDisplay(it.id)?.state } == mapPowerState &&
+                            (action == MapUnlockRecovery.Action.OFFER_RETRY || MapPreview.lastCardFrameAtMs() == cardFrame)
+                    }) {
                         active() && id > 0 && displayId == id && MapController.screenCycle == observedCycle &&
-                            phoneUnlocked() && MapController.recoveryTarget() == mapRecoveryTarget
+                            phoneUnlocked() && MapController.recoveryTarget() == mapRecoveryTarget &&
+                            userService != null && displayService === userService && SpikeShell.userServiceBinder === userService
                     }) {
                     unlockRecovery.finished(action, SystemClock.uptimeMillis())
                 }
                 if (unlocked && mapRecoveryTarget != null &&
                     output?.surfaceRebind?.isDue(uptime, MapPreview.lastCardFrameAtMs()) == true) {
                     MapController.rebindRetainedCard(output, mapRecoveryTarget,
-                        sessionCurrent = { active() && displayId == id },
-                        unlocked = { MapController.screenCycle == observedCycle && phoneUnlocked() })
+                        sessionCurrent = { active() && displayId == id && MapController.screenCycle == observedCycle &&
+                            userService != null && displayService === userService && SpikeShell.userServiceBinder === userService },
+                        canDetach = {
+                            val on = displays?.getDisplay(output.display.id)?.state == Display.STATE_ON
+                            output.surfaceRebind.observePower(SystemClock.uptimeMillis(), on, observedCycle)
+                            on && MapController.screenCycle == observedCycle && phoneUnlocked() &&
+                                userService != null && displayService === userService &&
+                                SpikeShell.userServiceBinder === userService && ShizukuTools.isReady
+                        })
                 }
                 val changed = activityKey != previousActivityState
                 val probeMap = output != null && uptime >= nextMapWindowProbe &&
@@ -451,6 +523,7 @@ object CarUiCaster {
                 }
                 val originalService = displayService
                 val sourcePage = MapController.touchPageStamp()
+                val pageRequest = MapController.stablePageRequest(sourcePage)
                 val privateDisplayLost = privateHome?.active == false
                 val homeMissing = displays != null && id > 0 && display == null
                 val privateHomeUnavailable = privateHome != null && (privateDisplayLost || homeMissing)
@@ -461,13 +534,180 @@ object CarUiCaster {
                 }
                 val online = videoOnline(pipeline, now)
                 val homeCovered = homeWindow.get()?.let { it.displayId == id && it.screenCycle == observedCycle && it.keyguard } == true
+                val home = caster
+                val binding = home?.videoBinding
+                val mounted = CarHomeWindow.current
+                val canRepair = running && !pending && recovery == null && online && mainAlive &&
+                    home != null && userService != null && originalService === userService &&
+                    id > 0 && display?.state == Display.STATE_ON && pageRequest != null &&
+                    sourcePage.screenCycle == observedCycle &&
+                    (!keyguardShowing || !homeCovered)
+                fun samePage() = monitor.isActive && active() && running && caster === home &&
+                    home?.videoBinding === binding && displayId == id &&
+                    displayService === userService && SpikeShell.userServiceBinder === userService &&
+                    ShizukuTools.isReady && pageRequest != null &&
+                    MapController.stablePageRequest(sourcePage) === pageRequest &&
+                    HyperCarRepo.snapshots.value.pipeline.screenOwned == true
+                val missing = canRepair && privateHome == null && !sourcePage.map && mounted == null
+                val missingOwner = if (missing) Triple(sourcePage, pageRequest, binding) else null
+                if (missingHome.observe(uptime, id, missing, missingOwner) && home != null && binding != null) {
+                    relaunch?.cancel()
+                    relaunch = launch(Dispatchers.IO) {
+                        fun inTime() = SystemClock.uptimeMillis() - uptime in 0L until 3_000L &&
+                            power?.isInteractive == interactive && samePage()
+                        fun eligible() = isActive && inTime() && privateHome == null && CarHomeWindow.current == null &&
+                            displays?.getDisplay(id)?.state == Display.STATE_ON
+                        val request = homeRelaunches.issue(id, ::eligible) ?: return@launch
+                        try {
+                            log("event=home_relaunch displayId=$id reason=window_missing")
+                            val result = SpikeDisplay.amStartComponentOnDisplay(id, homeComponent,
+                                recovery = request.serial, canStart = ::eligible)
+                            while (request.mounted == null && inTime()) {
+                                kotlinx.coroutines.delay(50)
+                            }
+                            if (!samePage()) return@launch
+                            val window = request.mounted
+                            val restored = window != null && window === CarHomeWindow.current
+                            log("event=home_relaunch_result displayId=$id accepted=${result.contains(" → exit=0 ")} restored=$restored")
+                            if (window != null && restored) main.post {
+                                if (inTime() && window === CarHomeWindow.current && home.requestProjectionSync(binding)) {
+                                    window.refreshFrame()
+                                }
+                            }
+                        } finally { homeRelaunches.retire(request) }
+                    }
+                }
+                val lockedEncoder = when {
+                    !canRepair || interactive != false || MapController.mapPausedForLock -> null
+                    sourcePage.map -> MapController.fullscreenEncoder?.takeIf {
+                        output?.mode == MapPresentation.FULLSCREEN && output.display.id > 0 &&
+                            displays?.getDisplay(output.display.id)?.state == Display.STATE_ON
+                    }
+                    mounted?.displayId == id -> home
+                    else -> null
+                }
+                if (lockedEncoder == null || userService == null || pageRequest == null) {
+                    lockedFrames.clear()
+                } else {
+                    val target = LockedProjectionProbe.Target(sourcePage, pageRequest, lockedEncoder, mounted, output, privateHome)
+                    fun lockedOutputCurrent() = samePage() && power?.isInteractive == false &&
+                        CarHomeWindow.current === mounted && lockedEncoder.videoBinding === target.binding &&
+                        privateHome === target.presentation && output === MapPreview.currentProjectionOutput() &&
+                        !MapController.mapPausedForLock
+                    if (lockedFrames.poll(target, width, height, ::log, ::lockedOutputCurrent)) {
+                        val sampledAt = lockedFrames.sampledAt
+                        val refreshed = MapController.refreshLockedProjection(target, userService, lockedFrames) {
+                            SystemClock.uptimeMillis() - sampledAt in 0..1_500L && lockedOutputCurrent()
+                        }
+                        log("event=locked_black_recovery displayId=$id map=${sourcePage.map} refreshed=$refreshed")
+                    }
+                }
+                // Observe only the active encoder input. Never block the watchdog, request
+                // a redraw or sample the phone display when there is no projection surface.
+                val edgeEncoder = when {
+                    !HyperCarRepo.logRecording || !canRepair || MapController.mapPausedForLock -> null
+                    sourcePage.map -> MapController.fullscreenEncoder?.takeIf {
+                        output?.mode == MapPresentation.FULLSCREEN && output.display.id > 0
+                    }
+                    mounted?.displayId == id || privateHome?.active == true -> home
+                    else -> null
+                }
+                if (edgeEncoder == null || pageRequest == null) {
+                    edgeWindow.clear()
+                    edgeSample?.cancel()
+                    edgeSample = null
+                } else if (edgeSample?.isActive != true && uptime - lockedFrames.sampledAt >= 1_000) {
+                    val owner = edgeEncoder.videoBinding
+                    val frames = edgeEncoder.encodedFrameCount
+                    if (edgeWindow.due(uptime, pageRequest, owner, frames)) {
+                        val targetHome = privateHome
+                        val input = edgeEncoder.encoderSurface
+                        val w = width
+                        val h = height
+                        val sampledDisplay = if (sourcePage.map) output?.display?.id else id
+                        edgeSample = scope.launch {
+                            fun valid(): Boolean {
+                                if (!isActive || !HyperCarRepo.logRecording || !samePage() ||
+                                    edgeEncoder.videoBinding !== owner || input !== edgeEncoder.encoderSurface ||
+                                    MapController.mapPausedForLock) return false
+                                val latest = HyperCarRepo.snapshots.value.pipeline
+                                if (latest.generation != pipeline.generation || latest.rebuilds != pipeline.rebuilds ||
+                                    !videoOnline(latest, SystemClock.elapsedRealtime())) return false
+                                return if (sourcePage.map) MapController.fullscreenEncoder === edgeEncoder &&
+                                    output === MapPreview.currentProjectionOutput()
+                                else CarHomeWindow.current === mounted && privateHome === targetHome
+                            }
+                            if (!valid()) return@launch
+                            val pixels = input?.takeIf { it.isValid }?.let {
+                                lockedFrames.readPixels(it, null, ProjectionEdges.W, ProjectionEdges.H)
+                            }
+                            val evidence = ProjectionEdges.describe(pixels, w, h)
+                            if (valid() && SystemClock.uptimeMillis() - uptime in 0..1_500L) {
+                                val page = if (sourcePage.map) "fullscreen_map" else "home"
+                                log("event=encoder_edges page=$page displayId=$sampledDisplay canvas=${w}x$h " +
+                                    "gen=${pipeline.generation} frames=$frames written=${pipeline.writtenFrames} " +
+                                    "$evidence receiver_display=unknown")
+                            }
+                        }
+                    }
+                }
                 val watchFrames = !MapController.switchingVideoSource &&
                     !(keyguardShowing && (homeCovered || privateHome == null && MapController.mapPausedForLock))
+                val sourceDisplay = if (sourcePage.map) output?.display?.id else id
+                fun currentPower() = sourceDisplay?.takeIf { it > 0 }?.let { displays?.getDisplay(it)?.state }
+                val sourcePower = currentPower()
+                if (screenCycleChanged || sourcePower != previousSourcePower) {
+                    // requestDisplayPower can return well before the actual OFF -> ON transition.
+                    previousSourcePower = sourcePower
+                    watchdog.powerChanged(now)
+                    firstFrame.observe(now, null, 0, 0)
+                }
                 val stalled = watchdog.observe(now, running && recovery == null && online && watchFrames,
-                    pipeline.sourceUnits, pipeline.writtenFrames)
+                    pipeline.sourceUnits, pipeline.writtenFrames, sourcePage.takeIf { it.map && interactive == false }) {
+                    MapController.redrawIdleMap { samePage() && power?.isInteractive == false &&
+                        output === MapPreview.currentProjectionOutput() }
+                }
+                val encoder = if (sourcePage.map) MapController.fullscreenEncoder else home
+                val videoBinding = encoder?.videoBinding
+                val observed = videoBinding?.observedFrames
+                val firstOutput = if (pipeline.sourceUnits == 0L && pipeline.writtenFrames == 0L &&
+                    online && watchFrames && !pending && recovery == null && pageRequest != null &&
+                    observed != null && userService != null && samePage())
+                    FirstOutput(pipeline.generation, pipeline.rebuilds, sourcePage, pageRequest, videoBinding,
+                        observed, if (sourcePage.map) output else mounted, sourcePower) else null
+                fun stillEmpty(): Boolean {
+                    val latest = HyperCarRepo.snapshots.value.pipeline
+                    return firstOutput != null && samePage() && encoder != null && currentPower() == firstOutput.displayState &&
+                        (if (sourcePage.map) MapController.fullscreenEncoder === encoder &&
+                            output === MapPreview.currentProjectionOutput() else mounted === CarHomeWindow.current) &&
+                        encoder.videoBinding === videoBinding && videoBinding?.observedFrames == firstOutput.observed &&
+                        videoOnline(latest, SystemClock.elapsedRealtime()) && latest.generation == firstOutput.generation &&
+                        latest.rebuilds == firstOutput.rebuilds && latest.sourceUnits == 0L && latest.writtenFrames == 0L
+                }
+                val firstAction = if (recovery == null)
+                    firstFrame.observe(now, firstOutput, pipeline.sourceUnits, pipeline.writtenFrames)
+                else FirstVideoFrameWatchdog.Action.WAIT
+                if (firstAction == FirstVideoFrameWatchdog.Action.REDRAW && firstOutput != null &&
+                    encoder != null && videoBinding != null) {
+                    log("event=first_frame_probe displayId=$id map=${sourcePage.map} $homeState encoded=${encoder.encodedFrameCount}")
+                    main.post {
+                        if (!firstFrame.pending(firstOutput)) return@post
+                        val valid = stillEmpty() && encoder.requestProjectionSync(videoBinding)
+                        if (valid) {
+                            if (sourcePage.map) MapController.redrawIdleMap(::stillEmpty)
+                            else if (mounted?.displayId == id && mounted === CarHomeWindow.current) {
+                                mounted.root.invalidate()
+                                mounted.refreshFrame()
+                            }
+                        }
+                        firstFrame.dispatched(SystemClock.elapsedRealtime(), firstOutput, valid)
+                    }
+                }
+                val noFirstFrame = firstAction == FirstVideoFrameWatchdog.Action.REBUILD
                 val retryFrame = !running && online && watchFrames && watchdog.shouldRetry(now)
                 val deferHomeRepair = privateHomeUnavailable && sourcePage.map && originalService === userService && pending
-                if ((pending || stalled || retryFrame) && recovery == null && mainAlive && now >= retryAt &&
+                if ((pending || stalled || noFirstFrame || retryFrame) && recovery == null && mainAlive && now >= retryAt &&
+                    (pending || !missingHome.awaitingWindow(uptime)) &&
                     !MapController.switchingVideoSource && !deferHomeRepair) {
                     val stalledSource = !pending
                     frameRecovery = stalledSource
@@ -493,12 +733,34 @@ object CarUiCaster {
                                         latest.generation != pipeline.generation ||
                                         latest.rebuilds != pipeline.rebuilds ||
                                         latest.sourceUnits != pipeline.sourceUnits) return@start null
+                                    // Check again after both lifecycle and page locks. The native counters can
+                                    // lag the codec callback, so pause against the captured binding and count.
+                                    if (!retryFrame) {
+                                        if (encoder == null || observed == null) return@start null
+                                        val stopped = MapController.stop {
+                                            if (!samePage() || (sourcePage.map && MapController.fullscreenEncoder !== encoder) ||
+                                                (noFirstFrame && !stillEmpty())) return@stop false
+                                            encoder.pauseIfSilent(videoBinding, observed) {
+                                                if (currentPower() != sourcePower || !samePage()) return@pauseIfSilent false
+                                                val live = HyperCarRepo.snapshots.value.pipeline
+                                                val at = SystemClock.elapsedRealtime()
+                                                active() && videoOnline(live, at) && live.generation == pipeline.generation &&
+                                                    live.rebuilds == pipeline.rebuilds && live.sourceUnits == pipeline.sourceUnits &&
+                                                    live.writtenFrames == pipeline.writtenFrames &&
+                                                    (!noFirstFrame || firstOutput != null && firstFrame.claim(at, firstOutput))
+                                            }.also { claimed ->
+                                                if (claimed) frameRestartStarted = true
+                                            }
+                                        }
+                                        if (!stopped) return@start null
+                                    }
                                     if (privateHome != null && !keyguardShowing && !sourcePage.map) {
                                         privateFallbackTicket = ticket
                                     }
                                     frameRestartStarted = true
-                                    log("recovery rebuilding source reason=frame_stall retry=$retryFrame oldDisplayId=$id sourceUnits=${latest.sourceUnits} writtenFrames=${latest.writtenFrames}")
-                                    stopForRecovery(keepAudio = true)
+                                    val reason = if (noFirstFrame) "first_frame_timeout" else "frame_stall"
+                                    log("recovery rebuilding source reason=$reason retry=$retryFrame oldDisplayId=$id sourceUnits=${latest.sourceUnits} writtenFrames=${latest.writtenFrames}")
+                                    stopForRecovery(keepAudio = true, mapStopped = !retryFrame)
                                     startLocked(app, ticket, attempt, keepAudio = true, current = ::active)
                                 }
                             } else {
@@ -528,6 +790,9 @@ object CarUiCaster {
                 event = withTimeoutOrNull(500) { events.receive() }
             }
         } finally {
+            edgeSample?.cancel()
+            lockedFrames.clear()
+            relaunch?.cancel()
             activityDiagnostics.cancel()
             activitySamples.close()
             recovery?.cancel()
@@ -546,10 +811,13 @@ object CarUiCaster {
         if (!current()) return "会话已停止，取消界面启动"
         val engineToken = if (independentFrameSink == null) RustCoreBridge.nativeVoiceKeyToken() else 0L
         if (!current() || (independentFrameSink == null && engineToken == 0L)) return "会话已停止，取消界面启动"
-        val desiredCodec = SettingsStore.preferredVideoCodec
+        val browser = browserOwner != null
+        val desiredCodec = if (browser) io.github.hypercar.settings.VideoCodec.H264 else SettingsStore.preferredVideoCodec
         val configuredFps = SettingsStore.videoFps
-        val requested = SettingsStore.encodingPlan
-        val limited = SettingsStore.receiverMaxFps != null
+        val requested = if (browser) io.github.hypercar.settings.VideoEncodingPlan.fit(
+            1280, 720, SettingsStore.videoFps.coerceIn(1, 30)
+        ) else SettingsStore.encodingPlan
+        val limited = browser || SettingsStore.receiverMaxFps != null
         if (running && (caster?.preferredCodec != desiredCodec || videoEncoding?.requested != requested ||
                 caster?.receiverRateLimited != limited)) {
             HyperCarRepo.log("CARUI: rebuilding home/map encoders codec=$desiredCodec target=${requested.width}x${requested.height}@${requested.fps}")
@@ -562,6 +830,7 @@ object CarUiCaster {
             if (!MapController.rebindVideoEngine(home, engineToken, trace, current)) {
                 return "会话已停止，取消界面启动"
             }
+            if (independentFrameSink == null) MapPreview.rebindProjection(context, current)
             trace?.log("home_reused", "homeDisplay=$displayId mapActive=${MapController.mapActive} canvas=${width}x$height")
             // A new native engine also needs the touch callback again.
             if (independentFrameSink == null) {
@@ -580,11 +849,11 @@ object CarUiCaster {
         var lastError: Exception? = null
         var encoder = ""
         var realtimeGuaranteed = false
-        for ((candidate, codec, mode, support) in requested.encoderAttempts(desiredCodec, VideoHardwareCapabilities::encoderSupport)) {
+        for ((candidate, codec, mode, support) in requested.encoderAttempts(desiredCodec, VideoHardwareCapabilities.shared::encoderSupport)) {
             if (!current()) return "会话已停止，取消编码启动"
             val next = SpikeCaster(width = candidate.width, height = candidate.height, fps = candidate.fps,
                 bitrate = candidate.bitrate, tag = TAG, preferredCodec = desiredCodec, receiverRateLimited = limited,
-                independentOutput = if (isYadeaSource) ::offerYadeaVideo else null,
+                independentOutput = independentOutput(),
                 encoderMode = mode, engineToken = engineToken, projectionTimestamps = true)
             try {
                 encoder = if (support == null) next.startEncoder() else next.startHardwareEncoder(codec, support)
@@ -715,18 +984,22 @@ object CarUiCaster {
         displayId = shellId
         encoder.setPushing(true)
         encoder.requestSyncFrame()
-        val component = "io.github.hypercar/" + CarHomeActivity::class.java.name
-        val launch = SpikeDisplay.amStartComponentOnDisplay(shellId, component, clearTask = false)
+        val launch = SpikeDisplay.amStartComponentOnDisplay(shellId, homeComponent, canStart = current)
         if (launch.contains(" → exit=0 ")) return launch
         HyperCarRepo.log("CARUI: 首页启动失败 $launch")
         return null
     }
 
+    private val homeComponent get() = "io.github.hypercar/" + CarHomeActivity::class.java.name
+
     private fun homeId(result: String): Int =
         result.takeIf { it.startsWith("OK id=") }?.removePrefix("OK id=")?.substringBefore(' ')?.toIntOrNull() ?: -1
 
-    fun requestKeyFrame() {
+    fun requestKeyFrame() = requestKeyFrame { true }
+
+    internal fun requestKeyFrame(current: () -> Boolean) {
         main.post {
+            if (!current()) return@post
             if (MapController.mapActive) MapController.requestKeyFrame()
             else {
                 caster?.requestSyncFrame()
@@ -816,15 +1089,19 @@ object CarUiCaster {
     }
 
     internal fun dispatchYadeaTouch(action: Int, x: Int, y: Int, sessionCurrent: () -> Boolean): Boolean {
-        val sink = independentFrameSink ?: return false
         val frame = CarTouchFrame.fromNative(action, intArrayOf(0, x, y)) ?: return false
+        return dispatchIndependentTouch(frame, sessionCurrent)
+    }
+
+    internal fun dispatchIndependentTouch(frame: CarTouchFrame, sessionCurrent: () -> Boolean): Boolean {
+        val sink = independentFrameSink ?: return false
         val ticket = lifecycle.ticket()
         val page = MapController.touchPageStamp()
         val grant = CarTouchGesture.Grant(ticket, 0, page)
         fun current() = independentFrameSink === sink && lifecycle.isCurrent(ticket) &&
             !MapController.switchingVideoSource && sessionCurrent()
         fun dispatch() {
-            yadeaTouchGesture.dispatch(frame, grant, current() && MapController.touchPageStamp() == page) {
+            independentTouchGesture.dispatch(frame, grant, current() && MapController.touchPageStamp() == page) {
                 targetForDown(page, ::current, ::current)
             }
         }
@@ -869,9 +1146,9 @@ object CarUiCaster {
 
     internal fun cancelRetiredHomeTouches() {
         touchListener?.cancelRetiredGesture()
-        if (isYadeaSource) {
-            if (Looper.myLooper() == Looper.getMainLooper()) yadeaTouchGesture.cancelIfRetired()
-            else main.post { yadeaTouchGesture.cancelIfRetired() }
+        if (usesIndependentOutput) {
+            if (Looper.myLooper() == Looper.getMainLooper()) independentTouchGesture.cancelIfRetired()
+            else main.post { independentTouchGesture.cancelIfRetired() }
         }
         MapPreview.cancelRetiredCardGesture()
     }
@@ -892,11 +1169,12 @@ object CarUiCaster {
         keepAudio: Boolean = false,
         idleDisplay: MapPreview.ProjectionDisplay? = null,
         preserveAudioRecovery: Boolean = false,
+        mapStopped: Boolean = false,
     ) {
         if (!keepAudio) release("audio") { CarAudioCapture.stop(resetRecovery = !preserveAudioRecovery) }
         if (!running && displayId < 0 && caster == null) return
         // Await surface detachment before destroying encoders; keep the map/navigation alive.
-        release("map") { MapController.stop() }
+        if (!mapStopped) release("map") { MapController.stop() }
         if (touchListener != null) release("touch") {
             touchListener?.retire()
             touchListener = null
@@ -904,11 +1182,14 @@ object CarUiCaster {
         }
         privateHome?.let { home -> release("private home") { withContext(NonCancellable + Dispatchers.Main.immediate) { home.close() } } }
         privateHome = null
-        if (shellHomeDisplayId > 0) release("display") { SpikeShell.releaseDisplay(shellHomeDisplayId) }
+        val retiringService = displayService
+        if (shellHomeDisplayId > 0 && retiringService != null) release("display") {
+            SpikeShell.releaseDisplay(shellHomeDisplayId, retiringService)
+        }
         shellHomeDisplayId = -1
-        if (idleDisplay != null && displayService != null && displayService == SpikeShell.userServiceBinder)
+        if (idleDisplay != null && retiringService != null && retiringService == SpikeShell.userServiceBinder)
             release("parked displays") {
-                MapPreview.parkAfterProjection(idleDisplay) { lifecycle.isCurrent(idleDisplay.ticket + 1) }
+                MapPreview.parkAfterProjection(idleDisplay, retiringService) { lifecycle.isCurrent(idleDisplay.ticket + 1) }
             }
         displayId = -1
         displayService = null

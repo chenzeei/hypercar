@@ -51,6 +51,9 @@
     <string name="phone_nearby_bluetooth_wifi">"附近设备（蓝牙 + Wi-Fi）"</string>
     <string name="phone_nearby_permission_hint">"连接车机热点、iAP2 配对、上车自动唤醒"</string>
     <string name="phone_location">"定位"</string>
+    <string name="phone_wifi_precise_location">"精确位置（可选）"</string>
+    <string name="phone_wifi_enable_location">"开启定位服务"</string>
+    <string name="phone_wifi_precise_location_hint">"如果系统隐藏了 Wi-Fi 名称，允许精确位置并开启定位服务有助于识别车机热点。"</string>
     <string name="phone_location_service_disabled">"已授权，但系统定位服务未开启——Android 12 仍连不上热点"</string>
     <string name="phone_location_permission_hint">"Android 12/12L 连车机热点需要"</string>
     <string name="phone_notifications">"通知"</string>
@@ -265,7 +268,7 @@
     <string name="phone_choose_a_setting">"选择要调整的功能"</string>
     <string name="phone_car_settings_summary">"车机型号、目标设备与上车自动连接"</string>
     <string name="phone_display_settings_summary">"画面来源、音频格式与显示参数"</string>
-    <string name="phone_selected_apps_count">"仅对自绘车机 UI 生效 · 已选 %1$s 个"</string>
+    <string name="phone_selected_apps_count">"已选 %1$s 个 · 在车机「更多应用」中打开"</string>
     <string name="phone_appearance_settings_summary">"跟随系统、液态玻璃浅色与深色"</string>
     <string name="phone_permission_settings_summary">"系统权限、后台运行与 Shizuku 授权"</string>
     <string name="phone_advanced_settings_summary">"启动时检查更新、手动蓝牙地址与配对重置"</string>
@@ -387,8 +390,19 @@
     <string name="phone_2_choose_the_projection_source">"2. 选择车机画面来源"</string>
     <string name="phone_hypercar_interface">"自绘界面"</string>
     <string name="phone_disconnect_to_switch_projection_sources">"断开连接后可切换画面来源。"</string>
+    <string name="phone_carlife_waiting_video">"车机已连接，正在等待 CarLife+ 画面"</string>
+    <string name="phone_open_baidu_carlife">"打开百度 CarLife+ 独立版"</string>
     <string name="phone_carlife_wireless_instructions">"在手机车联中打开 CarLife+ 的无线连接并开始连接，保持页面等待，HyperCar 会自动接入。"</string>
     <string name="phone_carwith_scaling_hint">"%1$s 画面按车机屏幕自动换算并按需拉伸，源画面最高 2560×2560，无需手动设置。"</string>
+    <string name="phone_short_video_keys">短视频切换键</string>
+    <string name="phone_short_video_keys_hint">仅在投屏前台为支持的短视频应用时，用上一首、下一首切换视频。需启动并授权 Shizuku，请在停车时使用。</string>
+    <string name="phone_projection_force_fill">强制铺满全屏</string>
+    <string name="phone_projection_force_fill_hint">画面已自动全屏时无需开启。仅在画面留边时尝试，可能拉伸画面、增加耗电。Car+、CarWith 和 CarLife+ 共用，下次连接生效。</string>
+    <string name="phone_projection_fill_insufficient">按上次车机参数检测，手机硬件编解码能力可能不足。强制铺满可能导致音画卡顿、音画不同步，建议保持关闭。</string>
+    <string name="phone_projection_fill_limited">手机可能无法按车机分辨率稳定转码。强制铺满可能导致音画卡顿、音画不同步，建议保持关闭。</string>
+    <string name="phone_projection_fill_unknown">暂时无法确认手机能否按车机分辨率稳定转码。强制铺满可能导致音画卡顿、音画不同步，是否继续？</string>
+    <string name="phone_projection_fill_warning">如果画面已自动全屏，无需开启。需要转码时会增加手机负担，可能导致音画卡顿、音画不同步。是否继续？</string>
+    <string name="phone_projection_fill_confirm">继续开启</string>
     <string name="phone_hypercar_authorization_needed">"自绘 UI 需先在「权限与后台」完成 Shizuku 授权。"</string>
     <string name="phone_hypercar_display_hint">"自绘 UI 使用下方显示设置。"</string>
     <string name="phone_carwith_unavailable">"启用系统 CarWith 或 Car+ 后可使用此画面来源。"</string>
@@ -426,9 +440,16 @@
     <string name="phone_calls_require_shizuku">"请先启动 Shizuku 并授权 HyperCar，才能使用车机通话。"</string>
     <string name="phone_hypercar_calls_hint">"使用车机扬声器和麦克风，需设备支持并授权 Shizuku。自绘界面可在 Android 17 及以上试用微信通话。下次连接生效。"</string>
     <string name="phone_carlife_calls_experimental">"CarLife+ 车机通话（实验）"</string>
+    <string name="phone_carplus_calls">"Car+ 车机通话"</string>
+    <string name="phone_call_mute_compat">"通话静音兼容模式"</string>
+    <string name="phone_call_mute_compat_hint">"仅在手机和车机同时出声时开启。车机未提供控制端口且通话收发、进度正常时，暂时静音手机。无法确认车机实际出声，如听不到请关闭。仅对当前档案和画面来源生效，下次连接生效。"</string>
+    <string name="phone_carplus_calls_hint">"仅控制当前车机档案的蜂窝通话桥接，不影响语音助手和地图。需启动并授权 Shizuku，下次连接生效。"</string>
     <string name="phone_carlife_calls_hint">"使用车机扬声器和麦克风进行蜂窝通话。需启动并授权 Shizuku，下次连接生效。"</string>
     <string name="phone_open_vehicle_connectivity">"打开手机车联"</string>
     <string name="phone_open_jovi_wireless">"打开 Jovi 无线连接页"</string>
+    <string name="phone_jovi_bluetooth_help">"在 Jovi 中选择「百度 CarLife+ Wi-Fi Direct」。如果「开始连接」是灰色，请开启 Wi-Fi，先连接车机蓝牙，确认 Jovi 显示已连接。仅配对可能不够。"</string>
+    <string name="phone_jovi_waiting_desktop">"已收到视频，尚未确认 Jovi 车机桌面"</string>
+    <string name="phone_jovi_check_desktop">"如果车机仍停在协议提示页，请在手机上打开 Jovi 智能车载，检查首次使用提示和连接状态。"</string>
     <string name="phone_jovi_wireless_instructions">"在 Jovi 智能车载中选择「百度 CarLife+ Wi-Fi Direct」，再点「开始连接」。"</string>
     <string name="phone_open_honor_wireless">"打开荣耀车联无线连接页"</string>
     <string name="phone_honor_wireless_instructions">"在荣耀车联中打开「无线 WLAN 连接」，再点「开始连接」。"</string>
@@ -480,9 +501,7 @@
     <string name="phone_no_developer_options">暂无开发者选项</string>
     <string name="phone_car_ringtone">车机来电铃声</string>
     <string name="phone_car_ringtone_hint">支持的车机会在手机静音或振动时照常播放固定来电铃声。自绘界面开启通知访问后也支持微信来电。下次连接生效。</string>
-    <string name="phone_voice_assistant">语音助手（自绘界面）</string>
-    <string name="phone_voice_assistant_summary">车机麦收音、云端语音识别与大模型</string>
-    <string name="phone_voice_mode_title">助手模式</string>
+    <string name="phone_voice_mode_title">语音助手</string>
     <string name="phone_voice_mode_hint">仅对自绘界面生效。手机麦克风与唤醒小德使用手机麦克风，云端大模型优先使用车机麦克风（不支持时自动回退手机麦），并经车机低延迟语音通道播报。下次连接生效。</string>
     <string name="phone_voice_mic_missing_hint">尚未授予麦克风权限。使用手机麦识别或车机麦回退时必须开启，建议现在授权。</string>
     <string name="phone_voice_grant_microphone">授予麦克风权限</string>
@@ -511,4 +530,10 @@
     <string name="phone_voice_asr_model_name">识别模型</string>
     <string name="phone_voice_test_connection">测试连接</string>
     <string name="phone_voice_testing">测试中…</string>
+    <string name="phone_amap_auto_gps">向高德车机版发送车机 GPS 和轮速</string>
+    <string name="phone_amap_auto_gps_hint">仅在自绘界面发送车机能提供的数据。需高德开启后端融合，9.5 版配置见使用文档。不会修改高德权限或系统定位。</string>
+    <string name="phone_car_map_pending">默认导航将在下次连接时生效，当前导航保持不变。</string>
+    <string name="phone_car_ui">车机界面</string>
+    <string name="phone_car_ui_summary">默认应用、音乐卡、自定义投屏应用和语音助手</string>
+    <string name="phone_default_apps">默认应用</string>
 </resources>

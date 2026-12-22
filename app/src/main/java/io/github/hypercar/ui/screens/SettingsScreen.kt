@@ -54,6 +54,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -76,7 +77,9 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.unit.dp
 import io.github.hypercar.headunit.displayText
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -84,12 +87,15 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.hypercar.carui.CarUiSettings
 import io.github.hypercar.headunit.ElectricVehicleProfile
 import io.github.hypercar.perm.AppPermissions
+import io.github.hypercar.perm.PermGroup
 import io.github.hypercar.session.CarLifeShortcutHost
 import io.github.hypercar.session.CarWithSourceProvider
+import io.github.hypercar.session.CarLifeSourcePolicy
 import io.github.hypercar.session.HyperCarRepo
+import io.github.hypercar.session.PairingEvidence
 import io.github.hypercar.session.JoviCarLifeShortcut
 import io.github.hypercar.session.StartupRequirements
-import io.github.hypercar.session.honorCarLifePage
+import io.github.hypercar.session.HonorCarLifeShortcut
 import io.github.hypercar.headunit.HeadUnitProfiles
 import io.github.hypercar.headunit.Hcp3Trial
 import io.github.hypercar.headunit.profileLanguage
@@ -97,6 +103,10 @@ import io.github.hypercar.settings.PairedReceiver
 import io.github.hypercar.settings.PhoneMacSource
 import io.github.hypercar.settings.SettingsRevision
 import io.github.hypercar.settings.SettingsStore
+import io.github.hypercar.settings.FillAction
+import io.github.hypercar.settings.HardwareVideoSupport
+import io.github.hypercar.settings.VideoHardwareCapabilities
+import io.github.hypercar.settings.fillAction
 import io.github.hypercar.settings.ProjectionTarget
 import io.github.hypercar.shizuku.ShizukuState
 import io.github.hypercar.shizuku.ShizukuTools
@@ -128,7 +138,7 @@ private enum class SettingsPage(@androidx.annotation.StringRes val title: Int) {
     ElectricVehicle(R.string.phone_electric_vehicles),
     HeadUnitPicker(R.string.phone_choose_a_head_unit_profile),
     Display(R.string.phone_display_and_sound),
-    VoiceAssistant(R.string.phone_voice_assistant),
+    CarUi(R.string.phone_car_ui),
     Permissions(R.string.phone_permissions_and_background),
     Advanced(R.string.phone_advanced_settings),
     Appearance(R.string.phone_appearance),
@@ -152,17 +162,14 @@ fun SettingsScreen(
     var pageName by rememberSaveable { mutableStateOf(SettingsPage.Main.name) }
     var electricProfile by rememberSaveable { mutableStateOf(ElectricVehicleProfile.Yadea.name) }
     val pickerState = rememberSaveableStateHolder()
-    var showProjectionApps by rememberSaveable { mutableStateOf(false) }
     val target = remember(SettingsRevision.value) { SettingsStore.projectionTarget }
     val developerMode = remember(SettingsRevision.value) { SettingsStore.developerModeEnabled }
     val developerMenuVisible = remember(SettingsRevision.value) { SettingsStore.developerMenuVisible }
-    val isSelfRenderedUi = remember(SettingsRevision.value, startup.source) {
-        startup.source == "car_ui"
-    }
+    val isSelfRenderedUi = startup.source == "car_ui"
     val page = SettingsPage.entries.firstOrNull {
         it.name == pageName &&
             (it != SettingsPage.Developer || developerMenuVisible) &&
-            (it != SettingsPage.VoiceAssistant || isSelfRenderedUi)
+            (it != SettingsPage.CarUi || isSelfRenderedUi)
     } ?: SettingsPage.Main
     fun open(destination: SettingsPage) { pageName = destination.name }
     BackHandler(enabled = page != SettingsPage.Main && page != SettingsPage.HeadUnitPicker) { open(page.parent) }
@@ -205,11 +212,7 @@ fun SettingsScreen(
                             SettingsMenuItem(stringResource(R.string.phone_display_and_sound), stringResource(R.string.phone_display_settings_summary)) { open(SettingsPage.Display) }
                             if (isSelfRenderedUi) {
                                 HorizontalDivider(color = StrokeGlass.copy(alpha = 0.5f))
-                                SettingsMenuItem(stringResource(R.string.phone_voice_assistant), stringResource(R.string.phone_voice_assistant_summary)) { open(SettingsPage.VoiceAssistant) }
-                            }
-                            HorizontalDivider(color = StrokeGlass.copy(alpha = 0.5f))
-                            SettingsMenuItem(stringResource(R.string.phone_projection_apps), stringResource(R.string.phone_selected_apps_count, CarUiSettings.projectionPackages.size)) {
-                                showProjectionApps = true
+                                SettingsMenuItem(stringResource(R.string.phone_car_ui), stringResource(R.string.phone_car_ui_summary)) { open(SettingsPage.CarUi) }
                             }
                             HorizontalDivider(color = StrokeGlass.copy(alpha = 0.5f))
                             SettingsMenuItem(stringResource(R.string.phone_appearance), stringResource(R.string.phone_appearance_settings_summary)) { open(SettingsPage.Appearance) }
@@ -224,10 +227,10 @@ fun SettingsScreen(
                         }
                     }
                     SettingsPage.Car -> {
-                        AutoConnectSection(startup)
-                        HeadUnitSection(target = target, connected = linkConnected && target == ProjectionTarget.CarPlay,
+                        if (target != ProjectionTarget.Browser) AutoConnectSection(startup)
+                        HeadUnitSection(target = target, connected = linkConnected && target != ProjectionTarget.Yadea,
                             onOpenPicker = { open(SettingsPage.HeadUnitPicker) })
-                        TargetCarSection()
+                        if (target != ProjectionTarget.Browser) TargetCarSection()
                     }
                     SettingsPage.ElectricVehicle -> when (ElectricVehicleProfile.entries.firstOrNull { it.name == electricProfile }
                         ?: ElectricVehicleProfile.Yadea) {
@@ -240,7 +243,20 @@ fun SettingsScreen(
                         ResolutionSection()
                         ScreenResourceSection()
                     }
-                    SettingsPage.VoiceAssistant -> VoiceAssistantSettingsSection()
+                    SettingsPage.CarUi -> {
+                        var showProjectionApps by rememberSaveable { mutableStateOf(false) }
+                        CarUiSection()
+                        GlassPanel(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp)) {
+                            SettingsMenuItem(
+                                stringResource(R.string.phone_projection_apps),
+                                stringResource(R.string.phone_selected_apps_count, CarUiSettings.projectionPackages.size),
+                            ) { showProjectionApps = true }
+                        }
+                        if (showProjectionApps) {
+                            ProjectionAppsDialog { showProjectionApps = false }
+                        }
+                        VoiceAssistantSettingsSection()
+                    }
                     SettingsPage.Permissions -> {
                         PermissionSettingsSection()
                         ShizukuSection()
@@ -282,9 +298,6 @@ fun SettingsScreen(
                 Spacer(Modifier.height(8.dp + LocalFloatingNavBarClearance.current))
             }
         }
-    }
-    if (page == SettingsPage.Main && showProjectionApps) {
-        ProjectionAppsDialog { showProjectionApps = false }
     }
 }
 
@@ -731,6 +744,34 @@ private fun PermissionSettingsSection() {
             Spacer(modifier = Modifier.height(6.dp))
             HorizontalDivider(color = StrokeGlass.copy(alpha = 0.5f))
 
+            if (!summary.locationRequired) {
+                val locationOff = remember(version) { AppPermissions.systemLocationEnabled(context) == false }
+                var requested by remember { mutableStateOf(false) }
+                InfoRow(
+                    label = stringResource(R.string.phone_wifi_precise_location),
+                    value = stringResource(when {
+                        !summary.location && !requested -> R.string.phone_request_permission
+                        !summary.location -> R.string.phone_open_settings
+                        locationOff -> R.string.phone_wifi_enable_location
+                        else -> R.string.phone_granted
+                    }),
+                    onClick = {
+                        when {
+                            !summary.location && !requested -> {
+                                requested = true
+                                launcher.launch(AppPermissions.perms(PermGroup.Location))
+                            }
+                            summary.location && locationOff -> AppPermissions.openLocationSettings(context)
+                            else -> AppPermissions.openAppDetails(context)
+                        }
+                    },
+                )
+                Text(
+                    text = stringResource(R.string.phone_wifi_precise_location_hint),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextSecondary,
+                )
+            }
             InfoRow(
                 label = stringResource(R.string.phone_autostart),
                 value = when (summary.autostart) {
@@ -1361,7 +1402,7 @@ private fun AudioSection() {
 }
 
 @Composable
-private fun SwitchRow(
+internal fun SwitchRow(
     title: String,
     subtitle: String,
     checked: Boolean,
@@ -1414,19 +1455,27 @@ private fun agoText(atMillis: Long): String {
 
 /* ---------- 车机档案（品牌/型号） ---------- */
 
+private data class ProfileSummary(val badge: String, val label: String, val model: String, val description: String)
+
 @Composable
 private fun HeadUnitSection(target: ProjectionTarget, connected: Boolean, onOpenPicker: () -> Unit) {
     val context = LocalContext.current
     val selection = remember(SettingsRevision.value) { io.github.hypercar.headunit.HeadUnitProfiles.selection() }
     val current = selection.profile ?: selection.lockedProfile
     LocalConfiguration.current
-    val yadeaSelected = target == ProjectionTarget.Yadea
-    val badge = if (yadeaSelected) ElectricVehicleProfile.Yadea.id else current?.badgeKey.orEmpty()
-    val label = if (yadeaSelected) stringResource(R.string.phone_yadea_profile_title) else selection.displayLabel(context)
-    val profileText = current?.displayText(context)
-    val model = if (yadeaSelected) stringResource(R.string.phone_electric_vehicle_dashboard) else profileText?.model
-    val description = if (yadeaSelected) stringResource(R.string.phone_yadea_profile_description)
-        else selection.blockReason(context) ?: profileText?.notes.orEmpty()
+    val (badge, label, model, description) = when (target) {
+        ProjectionTarget.Browser -> ProfileSummary(io.github.hypercar.headunit.HeadUnitPicker.BROWSER_BADGE,
+            stringResource(R.string.browser_title), stringResource(R.string.browser_model),
+            stringResource(R.string.browser_intro))
+        ProjectionTarget.Yadea -> ProfileSummary(ElectricVehicleProfile.Yadea.id,
+            stringResource(R.string.phone_yadea_profile_title), stringResource(R.string.phone_electric_vehicle_dashboard),
+            stringResource(R.string.phone_yadea_profile_description))
+        ProjectionTarget.CarPlay -> {
+            val profileText = current?.displayText(context)
+            ProfileSummary(current?.badgeKey.orEmpty(), selection.displayLabel(context), profileText?.model.orEmpty(),
+                selection.blockReason(context) ?: profileText?.notes.orEmpty())
+        }
+    }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         SectionLabel(text = stringResource(R.string.phone_head_unit_profile))
         GlassPanel(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp)) {
@@ -1441,19 +1490,19 @@ private fun HeadUnitSection(target: ProjectionTarget, connected: Boolean, onOpen
                 CarBrandBadge(badge, label, size = 48.dp)
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(label, color = TextPrimary, style = MaterialTheme.typography.titleMedium)
-                    model?.takeIf { it.isNotBlank() }?.let {
+                    model.takeIf { it.isNotBlank() }?.let {
                         Text(it, color = TextSecondary, style = MaterialTheme.typography.bodySmall)
                     }
                     if (description.isNotBlank()) {
                         Text(description, style = MaterialTheme.typography.bodySmall,
-                            color = if (yadeaSelected || selection.blockReason == null) TextSecondary else AmberWarning)
+                            color = if (target != ProjectionTarget.CarPlay || selection.blockReason == null) TextSecondary else AmberWarning)
                     }
                 }
                 Text("›", color = if (connected) TextSecondary else ElectricCyan,
                     style = MaterialTheme.typography.titleLarge)
             }
         }
-        if (!yadeaSelected && selection.profile?.id == HeadUnitProfiles.AUDI_HCP3_ID) {
+        if (target == ProjectionTarget.CarPlay && selection.profile?.id == HeadUnitProfiles.AUDI_HCP3_ID) {
             val trial = SettingsStore.hcp3Trial
             AdaptiveChoiceGroup(
                 options = listOf(
@@ -1537,13 +1586,14 @@ fun CarSourceSection(
                     CarWithSettingsShortcut()
                 }
                 if (current == "system_carlife") {
-                    SystemCarLifeSettingsShortcut(!connected)
+                    SystemCarLifeSettingsShortcut(!connected, showJoviGuide = true)
                 }
                 if (current == "system_carlife" || current == "carwith" && carWithLabel != null) {
+                    ProjectionFillSwitch(current, connected)
                     InstrumentMapSwitch(current, connected, shizukuState)
                 }
-                if (current == "car_ui" || current == "system_carlife") {
-                    CallAudioSwitch(current, connected, shizukuReadyForSwitches)
+                if (current == "car_ui" || current == "system_carlife" || current == "carwith" && carWithProvider != null) {
+                    ProjectionControlSwitches(current, connected, shizukuReadyForSwitches, carWithProvider)
                 }
             }
         }
@@ -1561,7 +1611,7 @@ fun CarSourceSection(
                 else stringResource(R.string.phone_hypercar_source_details),
                 color = TextSecondary, style = MaterialTheme.typography.bodySmall)
             if (current == "car_ui") {
-                CallAudioSwitch(current, connected, shizukuReadyForSwitches)
+                ProjectionControlSwitches(current, connected, shizukuReadyForSwitches)
             }
             Spacer(Modifier.height(8.dp))
             if (shizukuReadyForSwitches) {
@@ -1603,7 +1653,11 @@ fun CarSourceSection(
                     onClick = { selectSource("carwith") }, enabled = !connected,
                     modifier = Modifier.fillMaxWidth(), filled = current == "carwith")
                 if (carWithProvider == CarWithSourceProvider.Xiaomi) CarWithSettingsShortcut()
-                if (current == "carwith") InstrumentMapSwitch(current, connected, shizukuState)
+                if (current == "carwith") {
+                    ProjectionFillSwitch(current, connected)
+                    InstrumentMapSwitch(current, connected, shizukuState)
+                    ProjectionControlSwitches(current, connected, shizukuReadyForSwitches, carWithProvider)
+                }
             } else if (current == "carwith") {
                 Text(stringResource(R.string.phone_carwith_unavailable), color = AmberWarning,
                     style = MaterialTheme.typography.bodySmall)
@@ -1619,9 +1673,12 @@ fun CarSourceSection(
             CapsuleButton(if (current == "system_carlife") stringResource(R.string.phone_carlife_selected) else stringResource(R.string.phone_select_carlife),
                 onClick = { selectSource("system_carlife") }, enabled = !connected,
                 modifier = Modifier.fillMaxWidth(), filled = current == "system_carlife")
-            SystemCarLifeSettingsShortcut(!connected)
-            if (current == "system_carlife") InstrumentMapSwitch(current, connected, shizukuState)
-            if (current == "system_carlife") CallAudioSwitch(current, connected, shizukuReadyForSwitches)
+            SystemCarLifeSettingsShortcut(!connected, showJoviGuide = true)
+            if (current == "system_carlife") {
+                ProjectionFillSwitch(current, connected)
+                InstrumentMapSwitch(current, connected, shizukuState)
+                ProjectionControlSwitches(current, connected, shizukuReadyForSwitches)
+            }
             if (!compact) {
                 Spacer(Modifier.height(8.dp))
                 Text(stringResource(R.string.phone_authorization_refresh_hint), color = TextSecondary,
@@ -1652,6 +1709,64 @@ internal fun instrumentMapHint(system: Boolean, connected: Boolean, permission: 
 }
 
 @Composable
+private fun ProjectionFillSwitch(source: String, connected: Boolean) {
+    val revision = SettingsRevision.value
+    var confirming by remember(source, connected, revision) { mutableStateOf(false) }
+    fun change(enable: Boolean, confirmed: Boolean = false) {
+        when (fillAction(source, SettingsStore.carSource, connected || HyperCarRepo.hasCurrentSession, enable, confirmed)) {
+            FillAction.IGNORE -> return
+            FillAction.CONFIRM -> confirming = true
+            FillAction.ENABLE, FillAction.DISABLE -> {
+                SettingsStore.projectionForceFill = enable
+                SettingsRevision.bump()
+            }
+        }
+    }
+    SwitchRow(
+        title = stringResource(R.string.phone_projection_force_fill),
+        subtitle = stringResource(R.string.phone_projection_force_fill_hint),
+        checked = remember(revision) { SettingsStore.projectionForceFill },
+        enabled = !connected,
+        onCheckedChange = { change(it) },
+    )
+    if (!confirming) return
+    val support by produceState<HardwareVideoSupport?>(null, source, revision) {
+        value = withContext(Dispatchers.IO) {
+            runCatching {
+                val selected = SettingsStore.targetCarMac
+                val peer = PairingEvidence.assessmentReceiver(selected, SettingsStore.pairedCars)
+                val display = peer?.let {
+                    SettingsStore.assessmentDisplay(HeadUnitProfiles.selection().profile?.protocolProfileId,
+                        it, selected.isNullOrBlank())
+                }
+                VideoHardwareCapabilities().projectionFillSupport(source, display)
+            }.getOrDefault(HardwareVideoSupport.UNKNOWN)
+        }
+    }
+    val warning = when (support) {
+        null -> R.string.phone_checking
+        HardwareVideoSupport.UNSUPPORTED -> R.string.phone_projection_fill_insufficient
+        HardwareVideoSupport.UNGUARANTEED -> R.string.phone_projection_fill_limited
+        HardwareVideoSupport.UNKNOWN -> R.string.phone_projection_fill_unknown
+        HardwareVideoSupport.GUARANTEED -> R.string.phone_projection_fill_warning
+    }
+    AlertDialog(
+        onDismissRequest = { confirming = false },
+        title = { Text(stringResource(R.string.phone_projection_force_fill)) },
+        text = { Text(stringResource(warning)) },
+        confirmButton = {
+            TextButton(enabled = support != null, onClick = {
+                confirming = false
+                change(true, confirmed = true)
+            }) { Text(stringResource(R.string.phone_projection_fill_confirm)) }
+        },
+        dismissButton = {
+            TextButton(onClick = { confirming = false }) { Text(stringResource(R.string.phone_cancel)) }
+        },
+    )
+}
+
+@Composable
 private fun InstrumentMapSwitch(source: String, connected: Boolean, shizukuState: ShizukuState) {
     val shizukuReady = shizukuState == ShizukuState.Ready
     val scope = rememberCoroutineScope()
@@ -1679,19 +1794,51 @@ private fun InstrumentMapSwitch(source: String, connected: Boolean, shizukuState
 }
 
 @Composable
-private fun CallAudioSwitch(source: String, connected: Boolean, shizukuReady: Boolean) {
+private fun ProjectionControlSwitches(source: String, connected: Boolean, shizukuReady: Boolean,
+                            provider: CarWithSourceProvider? = null) {
     val scope = rememberCoroutineScope()
     val connectedNow by androidx.compose.runtime.rememberUpdatedState(connected)
     val self = source == "car_ui"
-    var saved by remember(source) {
-        mutableStateOf(if (self) SettingsStore.selfCallAudio else SettingsStore.systemCarLifeCallAudio)
+    if (self) {
+        val saved = remember(SettingsRevision.value) { SettingsStore.shortVideoKeys }
+        SwitchRow(
+            title = stringResource(R.string.phone_short_video_keys),
+            subtitle = stringResource(R.string.phone_short_video_keys_hint),
+            dimDisabledSubtitle = false,
+            checked = saved,
+            enabled = !connected && (saved || shizukuReady),
+            onCheckedChange = { enable ->
+                scope.launch {
+                    if (enable && !ShizukuTools.verifyReady()) return@launch
+                    if (connectedNow || HyperCarRepo.hasCurrentSession || source != SettingsStore.carSource) return@launch
+                    SettingsStore.shortVideoKeys = enable
+                    SettingsRevision.bump()
+                }
+            },
+        )
+    }
+    val carPlus = source == "carwith" && provider == CarWithSourceProvider.Oppo
+    val profile = remember(SettingsRevision.value) { HeadUnitProfiles.selection().profile?.id }
+    if (carPlus && profile == null) return
+    var saved by remember(source, provider, profile) {
+        mutableStateOf(when {
+            self -> SettingsStore.selfCallAudio
+            carPlus -> SettingsStore.carPlusCallAudio(checkNotNull(profile))
+            source == "carwith" -> true
+            else -> SettingsStore.systemCarLifeCallAudio
+        })
     }
     val state = ShizukuSwitchState(saved, connected, shizukuReady)
-    SwitchRow(
-        title = stringResource(if (self) R.string.phone_hypercar_calls else R.string.phone_carlife_calls_experimental),
+    if (source != "carwith" || carPlus) SwitchRow(
+        title = stringResource(when {
+            self -> R.string.phone_hypercar_calls
+            carPlus -> R.string.phone_carplus_calls
+            else -> R.string.phone_carlife_calls_experimental
+        }),
         subtitle = stringResource(when {
             !shizukuReady -> R.string.phone_calls_require_shizuku
             self -> R.string.phone_hypercar_calls_hint
+            carPlus -> R.string.phone_carplus_calls_hint
             else -> R.string.phone_carlife_calls_hint
         }),
         checked = state.checked,
@@ -1700,18 +1847,44 @@ private fun CallAudioSwitch(source: String, connected: Boolean, shizukuReady: Bo
             scope.launch {
                 if (!state.canChange(ShizukuTools.verifyReady(), connectedNow || HyperCarRepo.hasCurrentSession,
                         source == SettingsStore.carSource)) return@launch
-                if (self) SettingsStore.selfCallAudio = it else SettingsStore.systemCarLifeCallAudio = it
+                when {
+                    self -> SettingsStore.selfCallAudio = it
+                    carPlus -> {
+                        if (profile == null || profile != HeadUnitProfiles.selection().profile?.id) return@launch
+                        SettingsStore.setCarPlusCallAudio(profile, it)
+                    }
+                    else -> SettingsStore.systemCarLifeCallAudio = it
+                }
                 saved = it
             }
         },
         enabled = state.enabled,
     )
+    if (!saved || profile == null) return
+    val key = CarLifeSourcePolicy.callMuteKey(profile, source, provider)
+    var compat by remember(key) { mutableStateOf(SettingsStore.callMuteCompat(key)) }
+    SwitchRow(
+        title = stringResource(R.string.phone_call_mute_compat),
+        subtitle = stringResource(if (shizukuReady) R.string.phone_call_mute_compat_hint
+            else R.string.phone_calls_require_shizuku),
+        checked = compat && shizukuReady,
+        enabled = state.enabled,
+        onCheckedChange = { value ->
+            scope.launch {
+                if (!state.canChange(ShizukuTools.verifyReady(), connectedNow || HyperCarRepo.hasCurrentSession,
+                        source == SettingsStore.carSource) || !saved || profile != HeadUnitProfiles.selection().profile?.id) return@launch
+                SettingsStore.setCallMuteCompat(key, value)
+                compat = value
+            }
+        },
+    )
 }
 
 @Composable
-internal fun SystemCarLifeSettingsShortcut(enabled: Boolean, showFallback: Boolean = false, filled: Boolean = true) {
+internal fun SystemCarLifeSettingsShortcut(enabled: Boolean, showFallback: Boolean = false, filled: Boolean = true,
+                                           showJoviGuide: Boolean = false) {
     val context = LocalContext.current
-    val host = CarLifeShortcutHost.detect(context)
+    val host = remember(context) { CarLifeShortcutHost.detect(context) }
     if (host == null && !showFallback && StartupRequirements.systemCarLifePackage(context) == null) return
     var manualHint by rememberSaveable { mutableStateOf<Int?>(null) }
     val label = when (host) {
@@ -1719,9 +1892,15 @@ internal fun SystemCarLifeSettingsShortcut(enabled: Boolean, showFallback: Boole
         CarLifeShortcutHost.Honor -> R.string.phone_open_honor_wireless
         null -> R.string.phone_open_vehicle_connectivity
     }
+    if (showJoviGuide && host == CarLifeShortcutHost.Jovi) {
+        Text(stringResource(R.string.phone_jovi_bluetooth_help), color = TextSecondary,
+            style = MaterialTheme.typography.bodySmall)
+    }
     CapsuleButton(stringResource(label), onClick = {
         val hint = when (host) {
-            CarLifeShortcutHost.Jovi -> when (JoviCarLifeShortcut.open(context)) {
+            CarLifeShortcutHost.Jovi -> when (JoviCarLifeShortcut.open(context).also {
+                if (showJoviGuide) HyperCarRepo.log("SYSTEM-CARLIFE: user_entry=jovi page=${it ?: "manual"}")
+            }) {
                 JoviCarLifeShortcut.Page.Wireless -> null
                 JoviCarLifeShortcut.Page.Settings -> R.string.phone_jovi_wireless_instructions
                 null -> {
@@ -1729,11 +1908,15 @@ internal fun SystemCarLifeSettingsShortcut(enabled: Boolean, showFallback: Boole
                     null
                 }
             }
-            CarLifeShortcutHost.Honor -> if (honorCarLifePage.open(context)) {
-                R.string.phone_honor_wireless_instructions
-            } else {
-                manualHint = R.string.phone_honor_wireless_manually
-                null
+            CarLifeShortcutHost.Honor -> {
+                val route = HonorCarLifeShortcut.open(context)
+                HyperCarRepo.log("SYSTEM-CARLIFE: user_entry=honor opened=${route != null} " +
+                    "route=${route?.let { it.activityName ?: it.action } ?: "manual"}")
+                if (route != null) R.string.phone_honor_wireless_instructions
+                else {
+                    manualHint = R.string.phone_honor_wireless_manually
+                    null
+                }
             }
             null -> if (StartupRequirements.openSystemCarLife(context)) null
                 else R.string.phone_open_wireless_carlife_manually
@@ -1742,6 +1925,16 @@ internal fun SystemCarLifeSettingsShortcut(enabled: Boolean, showFallback: Boole
             android.widget.Toast.makeText(context, hint, android.widget.Toast.LENGTH_LONG).show()
         }
     }, enabled = enabled, modifier = Modifier.fillMaxWidth(), filled = filled)
+    // An installed APK does not identify the CMD listener. Never switch engines automatically.
+    if (host == CarLifeShortcutHost.Honor && remember(context) {
+            StartupRequirements.launcher(context, HonorCarLifeShortcut.BAIDU) != null
+        }) {
+        CapsuleButton(stringResource(R.string.phone_open_baidu_carlife), onClick = {
+            val opened = StartupRequirements.openLauncher(context, HonorCarLifeShortcut.BAIDU)
+            HyperCarRepo.log("SYSTEM-CARLIFE: user_entry=baidu opened=$opened")
+            if (!opened) manualHint = R.string.phone_open_wireless_carlife_manually
+        }, enabled = enabled, modifier = Modifier.fillMaxWidth(), filled = false)
+    }
     manualHint?.let { hint ->
         AlertDialog(
             onDismissRequest = { manualHint = null },

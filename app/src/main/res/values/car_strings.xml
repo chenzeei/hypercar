@@ -25,6 +25,7 @@
     <string name="car_distance_remaining">%1$s left</string>
     <string name="car_duration_hours_minutes">%1$d h %2$d min</string>
     <string name="car_duration_minutes">%1$d min</string>
+    <string name="car_resize_cards">Drag to resize cards. Double-tap to reset.</string>
     <string name="car_switch_music_source">Switch music source</string>
     <string name="car_open_in_music_card">Open in music card</string>
     <string name="car_expand_projected_app">Expand projected app</string>
@@ -91,7 +92,14 @@
     <string name="car_wallpaper_starry_sands">Starry Sands</string>
     <string name="car_wallpaper_default">Default</string>
     <string name="car_amap">AMap</string>
+    <string name="car_amap_auto_hint">AMap Auto supports cluster maps and HUD guidance on compatible vehicles. Traffic light countdowns depend on data from AMap Auto.</string>
+    <string name="car_amap_auto">AMap Auto</string>
     <string name="car_baidu_maps">Baidu Maps</string>
+    <string name="car_music_card_mode">Music card</string>
+    <string name="car_music_info">Music info</string>
+    <string name="car_music_project">Project app</string>
+    <string name="car_music_follow">Follow player</string>
+    <string name="car_music_project_hint">Choose a fixed app or follow the current player. If unavailable, the music info card is shown.</string>
     <string name="car_google_maps">Google Maps</string>
     <string name="car_answer">Answer</string>
     <string name="car_end_call">End call</string>

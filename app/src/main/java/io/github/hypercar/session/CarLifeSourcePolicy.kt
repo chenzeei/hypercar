@@ -10,6 +10,8 @@ import io.github.hypercar.settings.SettingsStore
 /** Entry lifecycle uses the attempt snapshot; wire protocol is negotiated separately in Rust. */
 internal object CarLifeSourcePolicy {
     fun isGateway(source: String) = source == "carwith" || source == "system_carlife"
+    fun nativeTrackKey(source: String, usage: Int) =
+        (usage == 0xB5 || usage == 0xB6) && isGateway(source)
     fun receiverTheme(source: String, provider: CarWithSourceProvider?) =
         source == "system_carlife" || source == "carwith" && provider == CarWithSourceProvider.Xiaomi
     fun allowsInstrumentMap(source: String, provider: CarWithSourceProvider?) =
@@ -29,8 +31,17 @@ internal object CarLifeSourcePolicy {
         if (isGateway(source)) profile.id == HeadUnitProfiles.BMW_ID85.id && mac(peer) != null
         else profile.protocolProfileId.startsWith("bmw_")
 
-    fun allowsCallAudio(source: String, systemCallAudio: Boolean, shizukuReady: Boolean) =
-        source == "carwith" || source == "system_carlife" && systemCallAudio && shizukuReady
+    fun allowsCallAudio(source: String, systemCallAudio: Boolean, shizukuReady: Boolean,
+                        provider: CarWithSourceProvider? = null, carPlusCalls: Boolean = true) =
+        source == "carwith" && (provider != CarWithSourceProvider.Oppo || carPlusCalls) ||
+            source == "system_carlife" && systemCallAudio && shizukuReady
+
+    fun carPlusCallKey(profileId: String) = "carplus_call_audio_$profileId"
+
+    fun callMuteKey(profileId: String, source: String, provider: CarWithSourceProvider?): String {
+        val route = if (source == "carwith") provider?.name ?: "unknown" else source
+        return "call_mute_compat_${route}_$profileId"
+    }
 
     fun allowsSelfCallAudio(source: String, enabled: Boolean, shizukuReady: Boolean) =
         enabled && shizukuReady && source == "car_ui"
@@ -40,6 +51,10 @@ internal object CarLifeSourcePolicy {
 
     fun recoverMissingFirstFrame(source: String, profile: HeadUnitProfile, provider: CarWithSourceProvider?) =
         source == "carwith" && profile.id == HeadUnitProfiles.GENERIC.id && provider == CarWithSourceProvider.Xiaomi
+
+    fun recoverHonorFirstFrame(source: String, profile: HeadUnitProfile, manufacturer: String, engine: String?) =
+        source == "system_carlife" && profile.id == HeadUnitProfiles.BMW_ID9.id &&
+            manufacturer.equals("HONOR", true) && engine == HonorCarLifeShortcut.ENGINE
 
     fun prewarmSize(systemCarLife: Boolean, cached: CarWithDisplay?, manualSize: Pair<Int, Int>): Pair<Int, Int> =
         cached?.let { it.width to it.height } ?: if (systemCarLife) manualSize else

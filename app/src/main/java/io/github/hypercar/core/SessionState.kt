@@ -78,6 +78,10 @@ data class SessionSnapshot(
     /** 最近日志（环形缓冲，供「诊断」页展示，无需 adb）。 */
     val recentLogs: List<String> = emptyList(),
     val receiverPairingRecovery: ReceiverPairingRecovery? = null,
+    private val carLifeRefusedAttempt: Long? = null,
+    private val carLifeVideoAttempt: Long? = null,
+    private val joviProbe: JoviProbe? = null,
+    private val joviWaiting: Boolean = false,
     /** 最新一行的序号。清空或环形淘汰时不复用，重复文本也能独立定位。 */
     val lastLogId: Long = 0L,
 ) {
@@ -85,6 +89,75 @@ data class SessionSnapshot(
         recentLogs = (recentLogs + lines).takeLast(LOG_KEEP_LINES),
         lastLogId = lastLogId + lines.size,
     )
+
+    private val PipelineDiagnostics.hasSourceFrame get() = sourceUnits > 0 || writtenFrames > 0
+
+    // An ownership round can end and restart without changing the engine generation.
+    class JoviProbe internal constructor(val attempt: Long, val generation: Long, val connection: LinkState.Connected)
+
+    private val PipelineDiagnostics.showingVideo get() =
+        active && recordAccepted && videoChannelReady && screenOwned != false && writtenFrames > 0 &&
+            activationFailure == null && !videoProjectionFailed
+
+    internal fun hasProjectedVideo(attempt: Long) =
+        attempt > 0 && attempt == connectionAttemptId && link is LinkState.Connected && pipeline.showingVideo
+
+    internal fun newJoviProbe(attempt: Long): JoviProbe? =
+        if (attempt > 0 && attempt == connectionAttemptId && link is LinkState.Connected && pipeline.showingVideo)
+            JoviProbe(attempt, pipeline.generation, link) else null
+
+    private fun matches(probe: JoviProbe) = probe.attempt == connectionAttemptId &&
+        probe.connection === link && probe.generation == pipeline.generation && pipeline.showingVideo
+
+    internal fun beginJoviProbe(probe: JoviProbe) =
+        if (matches(probe)) copy(joviProbe = probe, joviWaiting = false) else this
+
+    internal fun ownsJoviProbe(probe: JoviProbe) = joviProbe === probe && matches(probe)
+
+    internal fun withJoviWaiting(probe: JoviProbe, waiting: Boolean) =
+        if (ownsJoviProbe(probe)) copy(joviWaiting = waiting) else this
+
+    internal fun endJoviProbe(probe: JoviProbe) =
+        if (joviProbe === probe) copy(joviProbe = null, joviWaiting = false) else this
+
+    internal val showJoviHelp get() = joviWaiting && joviProbe != null && matches(joviProbe)
+
+    internal val showCarLifeHelp: Boolean get() =
+        carLifeRefusedAttempt == connectionAttemptId && link is LinkState.Connected &&
+            pipeline.active && pipeline.recordAccepted && pipeline.videoChannelReady &&
+            pipeline.screenOwned != false && !pipeline.hasSourceFrame
+
+    internal fun withCarLifeRefusal(attempt: Long, source: String): SessionSnapshot {
+        if (attempt <= 0 || attempt != connectionAttemptId || source != "system_carlife" ||
+            (link !is LinkState.Negotiating && link !is LinkState.Connected) ||
+            carLifeVideoAttempt == attempt || pipeline.active && pipeline.hasSourceFrame) return this
+        return copy(carLifeRefusedAttempt = attempt)
+    }
+
+    // Sender counters reset on a new screen grant. A startup refusal is obsolete
+    // once this source delivered a frame, even if the sender is replaced.
+    internal fun withMediaStats(video: VideoStats, audio: AudioStats) = copy(
+        video = video,
+        audio = audio,
+        carLifeRefusedAttempt = carLifeRefusedAttempt?.takeUnless { video.frames > 0 },
+        carLifeVideoAttempt = if (video.frames > 0) connectionAttemptId else carLifeVideoAttempt,
+    )
+
+    internal fun withPipeline(next: PipelineDiagnostics): SessionSnapshot {
+        val received = next.active && next.hasSourceFrame
+        return copy(
+            pipeline = next,
+            joviProbe = joviProbe?.takeIf {
+                matches(it) && next.showingVideo && next.generation == it.generation &&
+                    next.rebuilds == pipeline.rebuilds && next.writtenFrames >= pipeline.writtenFrames
+            },
+            carLifeRefusedAttempt = carLifeRefusedAttempt?.takeIf {
+                it == connectionAttemptId && next.active && !received &&
+                    (!pipeline.active || pipeline.generation == next.generation)
+            },
+            carLifeVideoAttempt = if (received) connectionAttemptId else carLifeVideoAttempt,
+        )
+    }
 
     internal fun withMfiResult(attempt: Long, verified: Boolean): SessionSnapshot {
         if (attempt == 0L || connectionAttemptId != attempt || link !is LinkState.Negotiating ||
@@ -109,5 +182,6 @@ data class SessionSnapshot(
             peer != null && peer.equals(it.peer, ignoreCase = true) && source == it.source && link is LinkState.Connected
         }
 
-    internal fun clearVideoAssessment() = copy(videoSourceStatus = null, receiverVideoTarget = null)
+    internal fun clearVideoAssessment() = copy(videoSourceStatus = null, receiverVideoTarget = null,
+        joviProbe = null, joviWaiting = false)
 }

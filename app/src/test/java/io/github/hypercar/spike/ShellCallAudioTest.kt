@@ -1,5 +1,6 @@
 package io.github.hypercar.spike
 
+import android.media.AudioRecord
 import java.nio.ByteBuffer
 import java.util.concurrent.Callable
 import java.util.concurrent.CountDownLatch
@@ -18,6 +19,37 @@ class ShellCallAudioTest {
 
     private val firstCall = CallOutputRecoveryScope(4, 6_000, 31)
     private val nextCall = CallOutputRecoveryScope(5, 8_000, 32)
+
+    @Test fun downlinkNeverBatchesStartupOrWaitsForExtraPcm() {
+        for (rate in listOf(16_000, 24_000, 44_100, 48_000)) {
+            val frame = 2 * (if (rate >= 44_100) 352 else rate / 50)
+            val capacity = rate * 160 / 1000 * 2
+            fun capture(ready: Boolean, elapsed: Long, first: Int = frame, extra: Int? = null): Int {
+                var reads = 0
+                val count = readCallDownlink(ready, rate, frame, capacity, { if (reads == 0) 0L else elapsed }) { offset, size, mode ->
+                    if (reads++ == 0) {
+                        assertEquals(0, offset)
+                        assertEquals(frame, size)
+                        assertEquals(AudioRecord.READ_BLOCKING, mode)
+                        first
+                    } else {
+                        assertEquals(frame, offset)
+                        assertEquals(capacity - frame, size)
+                        assertEquals(AudioRecord.READ_NON_BLOCKING, mode)
+                        checkNotNull(extra)
+                    }
+                }
+                assertEquals(if (extra == null) 1 else 2, reads)
+                return count
+            }
+            assertEquals(frame, capture(false, 0))
+            assertEquals(frame, capture(true, frame * 250_000_000L / rate))
+            assertEquals(frame - 2, capture(true, 0, first = frame - 2))
+            assertEquals(frame, capture(true, 0, extra = 0))
+            assertEquals(capacity, capture(true, 0, extra = capacity - frame))
+            assertEquals(-6, capture(true, 0, extra = -6))
+        }
+    }
 
     @Test
     fun uplinkPrefillBeforePlayIsLimitedToTheReportedSamsungPlatform() {
@@ -904,6 +936,59 @@ class ShellCallAudioTest {
         val output = LocalCallMute({ 0L }, { handset }, { handset = false; false }, { writes += it })
         output.confirm(650, approveMute)
         assertTrue(writes.isEmpty())
+    }
+
+    @Test fun delayedVolumeReadCannotReapplyAnExpiredAndRestoredMute() {
+        var now = 0L
+        var muted = false
+        var finishWhileReading = false
+        val writes = mutableListOf<Boolean>()
+        lateinit var output: LocalCallMute
+        output = LocalCallMute({ now }, { true }, {
+            if (finishWhileReading) {
+                finishWhileReading = false
+                now = 650
+                output.expire()
+                assertTrue(output.restore())
+            }
+            muted
+        }, { muted = it; writes += it })
+        output.confirm(650, approveMute)
+        now = 400
+        finishWhileReading = true
+        output.confirm(1050, approveMute)
+        assertEquals(listOf(true, false), writes)
+        assertFalse(muted)
+    }
+
+    @Test fun compatibilityRenewalsExpireOrRestoreAtHangupWithoutChangingAnExistingMute() {
+        for (hangup in listOf(false, true)) {
+            var now = 3_000L
+            var muted = false
+            val writes = mutableListOf<Boolean>()
+            val output = LocalCallMute({ now }, { true }, { muted }, { muted = it; writes += it })
+            val supervisor = CallOutputMuteWatchdog()
+            assertNull(supervisor.update(output))
+            repeat(6) {
+                output.confirm(now + 650, approveMute)
+                now += 200
+                assertNull(supervisor.update(output))
+            }
+            assertEquals(listOf(true), writes)
+            if (!hangup) {
+                now = 4_649
+                assertNull(supervisor.update(output))
+                now++
+            }
+            assertEquals(output, supervisor.update(if (hangup) null else output))
+            assertTrue(output.restore())
+            output.confirm(4_650, approveMute)
+            assertEquals(listOf(true, false), writes)
+            val alreadyMuted = LocalCallMute({ now }, { true }, { true }, { error("user mute changed") })
+            alreadyMuted.confirm(now + 650, approveMute)
+            alreadyMuted.requestRestore(retire = true)
+            assertFalse(alreadyMuted.needsRestore())
+        }
     }
 
     @Test fun muteWatchdogExpiresWithoutPcmAndRetriesTheRetiredOwnersRestore() {

@@ -2,6 +2,7 @@ package io.github.hypercar.core
 
 import io.github.hypercar.settings.VideoEncodingPlan
 import io.github.hypercar.settings.VideoHardwareCapabilities
+import io.github.hypercar.settings.SettingsStore
 
 /**
  * Rust 核心层 JNI 桥（libhypercar_core.so）。
@@ -46,7 +47,9 @@ object RustCoreBridge {
 
         fun onLog(line: String)
         fun onQueuedMediaDiagnostic(line: String, eventWallMs: Long) = onLog(line)
-        fun onCarWithReopen(attempt: Long, startup: Boolean, ticket: Long) {}
+        fun onCarWithReopen(attempt: Long, startup: Boolean, ticket: Long) =
+            onCarWithReopenForEngine(attempt, startup, ticket, 0L)
+        fun onCarWithReopenForEngine(attempt: Long, startup: Boolean, ticket: Long, hintOwner: Long) {}
         fun onPipeline(json: String) {}
         fun onEventChannel(rtsp: Long, uptime: Long, cause: String, videoTcp: String) {}
         fun onCarLifeMedia(json: String) {}
@@ -171,12 +174,14 @@ object RustCoreBridge {
     external fun nativeCarWithInitialLaunchFinished(owner: Long)
     external fun nativeCarWithNeedsInitialEntry(owner: Long): Boolean
     external fun nativeCarWithReopenCurrent(owner: Long, ticket: Long): Boolean
+    external fun nativeSystemListenerRefused(owner: Long, ticket: Long): Boolean
     external fun nativeCarWithSubmitReopen(owner: Long, ticket: Long): Boolean
     external fun nativeCarWithFinishReopen(owner: Long, ticket: Long)
 
     // JNI asks only when a cached or live receiver viewport becomes available.
     private fun resolveCarWithSourceMode(width: Int, height: Int, fps: Int): IntArray {
-        val mode = VideoHardwareCapabilities.carWithSourcePlan(VideoEncodingPlan(width, height, fps, 160))
+        val hardware = VideoHardwareCapabilities.forProjection(SettingsStore.projectionForceFill)
+        val mode = hardware.carWithSourcePlan(VideoEncodingPlan(width, height, fps, 160))
         return intArrayOf(mode.width, mode.height, mode.fps)
     }
 
@@ -208,8 +213,9 @@ object RustCoreBridge {
 
     /** Capture the native engine generation; zero means no input receiver. */
     external fun nativeVoiceKeyToken(): Long
+    external fun nativeSendTrackKey(token: Long, usage: Int, wifiIap2: Boolean, receivedNanos: Long): Boolean
     external fun nativeCancelMicrophone(token: Long): Boolean
-    external fun nativeToggleSelfVoice(owner: Long): Boolean
+    external fun nativeStartSelfVoice(owner: Long, token: Long): Boolean
     external fun nativeStartVoiceAudio(owner: Long, rate: Int, channels: Int): Boolean
     external fun nativePushVoiceAudioPcm(owner: Long, pcm: ShortArray, rate: Int, channels: Int): Boolean
     external fun nativeStopVoiceAudio(owner: Long): Boolean
@@ -270,7 +276,7 @@ object RustCoreBridge {
     external fun nativeStartNavigationAudio(rate: Int, channels: Int)
     external fun nativeSetCarRingtone(state: Long): Boolean
     external fun nativeCallAudioArmed(token: Long): Boolean
-    external fun nativeOfferCallAudio(token: Long, attempt: Long, rate: Int, socketFd: Int): Boolean
+    external fun nativeOfferCallAudio(token: Long, attempt: Long, rate: Int, socketFd: Int, muteCompat: Boolean): Boolean
     external fun nativeTryCallOutputJournalLock(fd: Int): Boolean
 
     /** The registered shell journal retains this shared selector until the UserService exits. */

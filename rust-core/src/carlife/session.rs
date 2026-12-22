@@ -11,11 +11,84 @@ pub(super) type Shared = Arc<Mutex<Session>>;
 
 /// A weak target always belongs to exactly one live CMD connection, never its retry.
 #[derive(Default)]
-pub(super) struct SystemVoiceTarget(Mutex<std::sync::Weak<Mutex<Session>>>);
+pub(super) struct HardKeyTarget(Mutex<std::sync::Weak<Mutex<Session>>>);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum VoiceRoute { Cmd(u64), EncryptedCtrl(u64) }
 
-impl SystemVoiceTarget {
+#[derive(Default)]
+struct TrackKeys {
+    owner: std::sync::Weak<crate::shutdown::EngineShutdown>,
+    edges: crate::media_key::skip::Edges,
+    pending: std::collections::VecDeque<(u64, std::time::Instant)>,
+    request: Arc<Notify>,
+}
+
+impl TrackKeys {
+    fn retire(&mut self) {
+        self.pending.clear();
+        self.edges = Default::default();
+        self.owner = Default::default();
+    }
+}
+
+const TRACK_TTL: Duration = Duration::from_secs(1);
+
+// The gateway can outlive its AirPlay subscriber. Recheck after pacing and
+// every Pending poll, up to the first accepted byte. Finish partial frames
+// on the same socket to preserve framing for the other hard keys.
+async fn write_track<W: tokio::io::AsyncWrite + Unpin>(
+    writer: &mut W, state: &Shared, owner: &std::sync::Weak<crate::shutdown::EngineShutdown>,
+    expires: std::time::Instant, plain: bool, wire: &[u8],
+) -> std::io::Result<bool> {
+    use std::task::Poll;
+    let Some(engine) = owner.upgrade() else { return Ok(false); };
+    let at = expires - TRACK_TTL;
+    let written = std::future::poll_fn(|cx| {
+        let s = state.lock();
+        if !s.tracks.owner.ptr_eq(owner) || s.keys_bound_at.is_none_or(|bound| at < bound) ||
+            std::time::Instant::now() >= expires || !s.track_ready(plain) {
+            return Poll::Ready(Ok(None));
+        }
+        engine.with_live_key(at, || std::pin::Pin::new(&mut *writer).poll_write(cx, wire).map_ok(Some))
+            .unwrap_or(Poll::Ready(Ok(None)))
+    }).await?;
+    let Some(n) = written else { return Ok(false); };
+    if n == 0 { return Err(std::io::ErrorKind::WriteZero.into()); }
+    writer.write_all(&wire[n..]).await?;
+    Ok(true)
+}
+
+impl HardKeyTarget {
+    pub(super) fn track_key(&self, engine: &Arc<crate::shutdown::EngineShutdown>, code: u64, at: std::time::Instant, source: crate::media_key::skip::Source,
+                            enqueue: impl FnOnce(std::time::Instant) -> bool) -> &'static str {
+        if !matches!(code, 15 | 16) { return "invalid"; }
+        // Pin this round until the single selected writer owns the key. A failed
+        // enqueue is never retried via Android's global media session.
+        let target = self.0.lock();
+        let Some(state) = target.upgrade() else { return "unbound"; };
+        let mut s = state.lock();
+        let expires = at + TRACK_TTL;
+        if !engine.accepts_key(at) || std::time::Instant::now() >= expires || s.keys_bound_at.is_none_or(|bound| at < bound) {
+            return "stale";
+        }
+        let plain = s.is_system_plain();
+        if !s.track_ready(plain) { return "not-ready"; }
+        let owner = Arc::downgrade(engine);
+        if !s.tracks.owner.ptr_eq(&owner) {
+            s.tracks.retire();
+            s.tracks.owner = owner;
+        }
+        if s.tracks.edges.duplicate(code, at, source) { return "mirror"; }
+        if plain {
+            if s.tracks.pending.len() >= 16 { return "full"; }
+            s.tracks.pending.push_back((code, expires));
+            s.tracks.request.notify_one();
+            return "CMD";
+        }
+        drop(s);
+        if enqueue(expires) { "CTRL" } else { "closed" }
+    }
+
     pub(super) fn route(&self) -> Option<VoiceRoute> {
         self.route_at(std::time::Instant::now())
     }
@@ -23,7 +96,7 @@ impl SystemVoiceTarget {
     pub(super) fn route_at(&self, received_at: std::time::Instant) -> Option<VoiceRoute> {
         let state = self.0.lock().upgrade()?;
         let session = state.lock();
-        if received_at < session.voice_bound_at? { return None; }
+        if received_at < session.keys_bound_at? { return None; }
         if session.is_system_plain() {
             Some(VoiceRoute::Cmd(session.voice_epoch))
         } else if session.dialect == CarLifeDialect::CarWithEncrypted41 && session.encrypted_ready() {
@@ -45,10 +118,18 @@ impl SystemVoiceTarget {
 
     pub(super) fn bind(&self, state: &Shared) {
         let mut target = self.0.lock();
-        state.lock().voice_bound_at = Some(std::time::Instant::now());
+        state.lock().keys_bound_at = Some(std::time::Instant::now());
         *target = Arc::downgrade(state);
     }
-    pub(super) fn clear(&self) { *self.0.lock() = std::sync::Weak::new(); }
+    pub(super) fn clear(&self) {
+        let mut target = self.0.lock();
+        if let Some(state) = target.upgrade() {
+            let mut s = state.lock();
+            s.keys_bound_at = None;
+            s.tracks.retire();
+        }
+        *target = Default::default();
+    }
     pub(super) fn epoch(&self) -> Option<u64> {
         match self.route()? { VoiceRoute::Cmd(epoch) => Some(epoch), _ => None }
     }
@@ -67,8 +148,72 @@ impl SystemVoiceTarget {
 }
 
 #[test]
+fn native_tracks_require_current_started_round_and_consume_mirrors() {
+    use crate::media_key::skip::Source::*;
+    use std::time::Instant;
+    let target = HardKeyTarget::default();
+    let engine = Arc::new(crate::shutdown::EngineShutdown::new());
+    let state = Arc::new(Mutex::new(Session::new(CarLifeDialect::CarWithEncrypted41)));
+    target.bind(&state);
+    assert_eq!(target.track_key(&engine, 16, Instant::now(), Hid, |_| panic!()), "not-ready");
+    {
+        let mut s = state.lock();
+        s.started = true;
+        s.ready = true;
+        s.admitted = true;
+        s.proof_ok = true;
+    }
+    let at = Instant::now();
+    assert_eq!(target.track_key(&engine, 16, at, Wifi, |_| true), "CTRL");
+    assert_eq!(target.track_key(&engine, 16, at, Hid, |_| panic!()), "mirror");
+    target.clear();
+    assert_eq!(target.track_key(&engine, 15, at, Bluetooth, |_| panic!()), "unbound");
+    target.bind(&state);
+    let before = state.lock().keys_bound_at.unwrap() - Duration::from_millis(1);
+    assert_eq!(target.track_key(&engine, 15, before, Bluetooth, |_| panic!()), "stale");
+}
+
+#[tokio::test]
+async fn native_track_rechecks_owner_after_backpressure_and_protocol_changes() {
+    use crate::media_key::skip::Source::*;
+    use crate::shutdown::EngineShutdown;
+    use std::time::Instant;
+    let target = HardKeyTarget::default();
+    let state = microphone_test_session();
+    target.bind(&state);
+    let old = Arc::new(EngineShutdown::new());
+    let at = Instant::now();
+    assert_eq!(target.track_key(&old, 16, at, Hid, |_| true), "CTRL");
+    let (mut tx, mut rx) = tokio::io::duplex(1);
+    tx.write_all(&[1]).await.unwrap();
+    let owner = Arc::downgrade(&old);
+    let send = write_track(&mut tx, &state, &owner, at + TRACK_TTL, false, &[16]);
+    tokio::pin!(send);
+    tokio::select! {
+        biased;
+        _ = &mut send => panic!("blocked writer completed"),
+        _ = tokio::task::yield_now() => {}
+    }
+    old.request(false);
+    assert_eq!(rx.read_u8().await.unwrap(), 1);
+    assert!(!send.await.unwrap());
+    let next = Arc::new(EngineShutdown::new());
+    let at = Instant::now();
+    assert_eq!(target.track_key(&next, 16, at, Wifi, |_| true), "CTRL");
+    assert_eq!(target.track_key(&old, 15, at, Bluetooth, |_| panic!()), "stale");
+    assert_eq!(target.track_key(&next, 16, at, Hid, |_| panic!()), "mirror");
+    target.clear();
+    let plain = Arc::new(Mutex::new(Session::new(CarLifeDialect::SystemPlain32)));
+    target.bind(&plain);
+    let before = plain.lock().keys_bound_at.unwrap() - Duration::from_millis(1);
+    assert_eq!(target.track_key(&next, 15, before, Bluetooth, |_| panic!()), "stale");
+    assert!(!write_track(&mut tokio::io::sink(), &state, &Arc::downgrade(&next),
+        at + TRACK_TTL, false, &[16]).await.unwrap());
+}
+
+#[test]
 fn voice_ctrl_requires_current_authenticated_encrypted_round() {
-    let target = SystemVoiceTarget::default();
+    let target = HardKeyTarget::default();
     let encrypted = || Arc::new(Mutex::new(Session::new(CarLifeDialect::CarWithEncrypted41)));
     let old = encrypted();
     target.bind(&old);
@@ -88,7 +233,7 @@ fn voice_ctrl_requires_current_authenticated_encrypted_round() {
     let new = encrypted();
     admit(&new);
     target.bind(&new);
-    let before = new.lock().voice_bound_at.unwrap() - std::time::Duration::from_millis(1);
+    let before = new.lock().keys_bound_at.unwrap() - std::time::Duration::from_millis(1);
     assert_eq!(target.route_at(before), None);
     assert!(matches!(target.route(), Some(VoiceRoute::EncryptedCtrl(_))));
     assert!(!target.encrypted_start(epoch, || panic!()));
@@ -290,6 +435,8 @@ pub(super) struct Session {
     declared_display: Option<(u32,u32)>,
     pub started: bool,
     pub(super) video_start_written: Arc<Notify>,
+    pub(super) honor_first_frame: bool,
+    pub(super) voice_trace: Option<Arc<super::channel_diagnostics::VoiceMark>>,
     pub(super) video_sync_received: Option<watch::Sender<VideoSync>>,
     pub(super) native_canvas: Option<watch::Sender<NativeCanvas>>,
     plain_native_feature: bool,
@@ -297,8 +444,9 @@ pub(super) struct Session {
     navigation_requested: bool,
     navigation_started: bool,
     vehicle_gps_subscribed: bool,
+    tracks: TrackKeys,
     voice_epoch: u64,
-    voice_bound_at: Option<std::time::Instant>,
+    keys_bound_at: Option<std::time::Instant>,
     voice_request: Arc<Notify>,
     voice_lease: Option<tokio::time::Instant>,
     voice_pending: std::collections::VecDeque<(u64, std::time::Instant)>,
@@ -315,7 +463,9 @@ impl Default for Session {
             init_used_fallback: false,
             proof_ok: false, protocol_progress: Arc::new(Progress::default()), admitted: false, features_requested: false, features_sent: false, feature_ack: false, feature_deadline: None,
             init_display: ReceiverDisplay::default(),
-            rsa: None, seed: None, ready: false, init_sent: false, init_fps: None, init_canvas: None, reconfigure_request: Arc::new(Notify::new()), encoder_epoch: 0, encoder_actual: None, encoder_fps: None, declared_display: None, started: false, video_start_written:Arc::new(Notify::new()), video_sync_received:None, native_canvas:None, plain_native_feature:false, matched: false, navigation_requested: false, navigation_started: false, vehicle_gps_subscribed: false, voice_epoch: 0, voice_bound_at: None, voice_request: Arc::new(Notify::new()), voice_lease: None, voice_pending: std::collections::VecDeque::new() }
+            honor_first_frame: false,
+            voice_trace: None,
+            rsa: None, seed: None, ready: false, init_sent: false, init_fps: None, init_canvas: None, reconfigure_request: Arc::new(Notify::new()), encoder_epoch: 0, encoder_actual: None, encoder_fps: None, declared_display: None, started: false, video_start_written:Arc::new(Notify::new()), video_sync_received:None, native_canvas:None, plain_native_feature:false, matched: false, navigation_requested: false, navigation_started: false, vehicle_gps_subscribed: false, tracks: TrackKeys::default(), voice_epoch: 0, keys_bound_at: None, voice_request: Arc::new(Notify::new()), voice_lease: None, voice_pending: std::collections::VecDeque::new() }
     }
 }
 
@@ -444,6 +594,10 @@ impl Session {
     fn vehicle_gps_ready(&self) -> bool {
         if self.is_system_plain() { self.media_ready() }
         else { self.vehicle_gps_subscribed && self.started && self.navigation_ready() }
+    }
+    fn track_ready(&self, plain: bool) -> bool {
+        if plain { self.voice_ready() }
+        else { self.dialect == CarLifeDialect::CarWithEncrypted41 && self.started && self.encrypted_ready() }
     }
     fn voice_ready(&self) -> bool {
         self.is_system_plain() && self.media_ready() && self.matched && self.info.is_some()
@@ -825,6 +979,10 @@ async fn write_system_voice(wr:&mut tokio::net::tcp::OwnedWriteHalf, state:&Shar
     let written=tokio::time::timeout(Duration::from_millis(250),send_cmd(wr,0x68008,&body)).await;
     if !matches!(written,Ok(true)) { return Err("System CarLife voice command write failed".into()); }
     state.lock().voice_lease=if key==0x21 {Some(tokio::time::Instant::now()+Duration::from_secs(60))} else {None};
+    if key == 0x21 {
+        let trace = state.lock().voice_trace.clone();
+        if let Some(trace) = trace { trace.written("CMD"); }
+    }
     crate::emit_hid_log(&format!("VOICE-KEY: System CMD 0x68008 key=0x{key:x} written (recognition unconfirmed)"));
     Ok(())
 }
@@ -947,12 +1105,15 @@ pub(super) async fn run(stream: TcpStream, events: mpsc::UnboundedSender<CarLife
     let mut theme = cfg.theme.as_ref().map(super::theme::ThemeSource::subscribe);
     let mut sent_theme = None;
     let mut next_reset = tokio::time::Instant::now();
+    let mut honor_reset: Option<(tokio::time::Instant, watch::Receiver<VideoSync>)> = None;
     #[cfg(test)]
     { state.lock().probe_reset = Some(reset_request.clone()); }
     let mut navigation_diagnostics = super::navigation::Diagnostics::default();
     let mut rx_log = super::log_sampling::CommandRx::default();
     let reconfigure_request=state.lock().reconfigure_request.clone();
     let voice_request = state.lock().voice_request.clone();
+    let track_request = state.lock().tracks.request.clone();
+    let mut last_track: Option<(u64, std::time::Instant)> = None;
     let protocol_progress = state.lock().protocol_progress.clone();
     let mut next_gps = tokio::time::Instant::now();
     let mut gps_sent = 0_u64;
@@ -1029,7 +1190,10 @@ pub(super) async fn run(stream: TcpStream, events: mpsc::UnboundedSender<CarLife
         if !waiting_for_source_sync { late_sync_deadline = None; }
         let gps = cfg.vehicle_gps.as_ref().filter(|_| state.lock().vehicle_gps_ready());
         let feature_deadline = state.lock().feature_timeout();
-        let voice_deadline = state.lock().voice_lease;
+        let (voice_deadline, track) = {
+            let s = state.lock();
+            (s.voice_lease, s.tracks.pending.front().copied())
+        };
         let theme_ready = started && theme.is_some() && state.lock().navigation_ready();
         let read = tokio::select! {
             _ = async { theme.as_mut().unwrap().changed().await }, if theme_ready => {
@@ -1054,6 +1218,32 @@ pub(super) async fn run(stream: TcpStream, events: mpsc::UnboundedSender<CarLife
                     if write_display_init(&mut wr, id, &requested, &cfg, &state).await? { continue; }
                     if !send_cmd(&mut wr,id,&body).await { return Err("System CarLife reconfiguration write failed".into()); }
                 }
+                continue;
+            }
+            _ = track_request.notified(), if system_plain && track.is_none() => continue,
+            // Pace identical presses without blocking CMD reads or the voice stop lease.
+            _ = async {
+                if let (Some((code, _)), Some((last, sent))) = (track, last_track) {
+                    if code == last {
+                        tokio::time::sleep_until((sent + Duration::from_millis(55)).into()).await;
+                    }
+                }
+            }, if system_plain && track.is_some() => {
+                let (code, expires, owner) = {
+                    let mut s = state.lock();
+                    if s.tracks.pending.front().copied() != track { continue; }
+                    let Some((code, expires)) = s.tracks.pending.pop_front() else { continue; };
+                    (code, expires, s.tracks.owner.clone())
+                };
+                let wire = build_cmd_frame(CTRL_CAR_HARD_KEY_CODE, &[8, code as u8]);
+                match tokio::time::timeout(Duration::from_millis(250),
+                    write_track(&mut wr, &state, &owner, expires, true, &wire)).await {
+                    Ok(Ok(false)) => continue,
+                    Ok(Ok(true)) => {}
+                    _ => return Err("CarLife track hard key write failed".into()),
+                }
+                last_track = Some((code, std::time::Instant::now()));
+                crate::emit_hid_log(&format!("MEDIA-KEY: CMD written key={code}"));
                 continue;
             }
             _ = voice_request.notified(), if system_plain => {
@@ -1112,12 +1302,22 @@ pub(super) async fn run(stream: TcpStream, events: mpsc::UnboundedSender<CarLife
                 // Leave the single Notify permit pending through the cooldown.
                 // The command socket can still read and handle other work meanwhile.
                 if next_reset > tokio::time::Instant::now() { tokio::time::sleep_until(next_reset).await; }
-                reset_request.notified().await
+                let Some((deadline, sync)) = &honor_reset else { return reset_request.notified().await; };
+                tokio::select! {
+                    biased;
+                    request = reset_request.notified() => request,
+                    // Never queue a timer on the hub's cross-round Notify.
+                    _ = tokio::time::sleep_until(*deadline) => ResetReason::MissingFirstFrame(sync.clone()),
+                }
             }, if started => {
+                let startup = matches!(reset, ResetReason::MissingFirstFrame(_));
                 // mcarplay CarLifeSession.requestKeyFrame: CMD 0x1800B, not CTRL or START.
                 if !reset.send(&mut wr).await.map_err(|e| format!("CarWith RESET write failed: {e}"))? {
+                    if startup { honor_reset = None; }
                     continue;
                 }
+                honor_reset = None;
+                if startup { emit_log("CARLIFE-HS: HONOR no configured picture 2s after START; requested one keyframe on current CMD"); }
                 #[cfg(test)]
                 { state.lock().probe_reset_written = true; }
                 next_reset = tokio::time::Instant::now() + Duration::from_secs(1);
@@ -1203,7 +1403,10 @@ pub(super) async fn run(stream: TcpStream, events: mpsc::UnboundedSender<CarLife
                     emit_log(&format!("CARWITH-SIZE: receiver={width}x{height} request={}x{} max_edge={} requested_fps={} effective_fps={}",first_int(&body,1).unwrap_or(0),first_int(&body,2).unwrap_or(0),cfg.source_max_edge.unwrap_or(2560),cfg.fps,first_int(&body,3).unwrap_or(0)));
                 }
                 if id==CMD_VIDEO_ENCODER_START {
-                    protocol_progress.started.store(true, Ordering::Relaxed);
+                    let initial = !protocol_progress.started.swap(true, Ordering::Relaxed);
+                    if initial && state.lock().honor_first_frame {
+                        honor_reset = source_sync.clone().map(|sync| (tokio::time::Instant::now() + Duration::from_secs(2), sync));
+                    }
                     state.lock().video_start_written.notify_one();
                     emit_log("CARWITH-NAV: authenticated CMD/DATA monitoring 0x10030; dashboard card alone does not confirm HUD output");
                     let _=events.send(CarLifeEvent::Handshake);
@@ -1339,7 +1542,8 @@ pub(super) async fn control(mut stream: TcpStream, queue: Arc<Mutex<Vec<QueuedCo
             let Some((kind, body, _)) = read_cmd_frame(&packet.bytes) else {continue};
             let hard_key = if kind == CTRL_CAR_HARD_KEY_CODE { first_int(&body, 1) } else { None };
             let phone_key = hard_key.filter(|code| matches!(code, 2 | 3));
-            let selector = hard_key.filter(|&code| matches!(code, SELECTOR_PREVIOUS | SELECTOR_NEXT));
+            let track_key = hard_key.filter(|&code| matches!(code, 15 | 16));
+            let selector = hard_key.filter(|&code| matches!(code, SELECTOR_PREVIOUS | SELECTOR_NEXT)).or(track_key);
             // CarlifeTouchManager drops an identical hard key within 50ms of the previous one.
             if let (Some(code), Some((previous, sent_at))) = (selector, last_selector) {
                 let due = sent_at + Duration::from_millis(55);
@@ -1357,23 +1561,35 @@ pub(super) async fn control(mut stream: TcpStream, queue: Arc<Mutex<Vec<QueuedCo
             }
             let wire={
                 let s=state.lock();
-                if phone_key.is_some() && (s.dialect != CarLifeDialect::CarWithEncrypted41 || !s.started || !s.navigation_ready()) {
-                    crate::emit_hid_log("PHONE-KEY: dropped before authenticated CarWith source ready");
+                if (phone_key.is_some() || track_key.is_some()) && (s.dialect != CarLifeDialect::CarWithEncrypted41 || !s.started || !s.navigation_ready()) {
+                    crate::emit_hid_log(if track_key.is_some() { "MEDIA-KEY: dropped before encrypted source ready" }
+                        else { "PHONE-KEY: dropped before authenticated CarWith source ready" });
                     continue;
                 }
                 if !s.started { if packet.expires.is_some(){emit_log("CARWITH-CTRL: source not ready; command dropped");} continue; }
                 let Ok(body)=s.encrypt(&body) else {return ChannelEnd::new("CTRL", "encryptFailed")};
                 build_cmd_frame(kind,&body)
             };
-            if let Err(error) = stream.write_all(&wire).await {
+            if track_key.is_some() {
+                let (Some(owner), Some(expires)) = (&packet.track_owner, packet.expires) else { continue; };
+                match write_track(&mut stream, &state, owner, expires, false, &wire).await {
+                    Ok(false) => continue,
+                    Ok(true) => {}
+                    Err(error) => return ChannelEnd::io("CTRL", "write", error),
+                }
+            } else if let Err(error) = stream.write_all(&wire).await {
                 if let Some(code) = phone_key { crate::emit_hid_log(&format!("PHONE-KEY: key={code} CTRL write failed")); }
                 return ChannelEnd::io("CTRL", "write", error);
             }
             sent+=1;
             if let Some(code) = phone_key { crate::emit_hid_log(&format!("PHONE-KEY: encrypted CTRL written key={code} (execution unconfirmed)")); }
             if let Some(code) = hard_key {
+                if code == 0x21 {
+                    let trace = state.lock().voice_trace.clone();
+                    if let Some(trace) = trace { trace.written("CTRL"); }
+                }
                 last_selector = selector.map(|key| (key, std::time::Instant::now()));
-                if code == 0x21 || sent <= 8 || sent % 60 == 0 {
+                if track_key.is_some() || code == 0x21 || sent <= 8 || sent % 60 == 0 {
                     crate::emit_hid_log(&format!("CARWITH-KEY: encrypted CTRL write key={code}"));
                 }
             }
@@ -1446,6 +1662,7 @@ mod tests {
         let queue = Arc::new(Mutex::new(vec![]));
         for code in [6, 6, 7] {
             queue.lock().push(QueuedControl {
+                track_owner: None,
                 bytes: build_cmd_frame(0x68008, &[8, code]),
                 expires: None,
                 touch: None,
@@ -1469,35 +1686,48 @@ mod tests {
     fn console_keys_use_only_the_active_source_and_never_seek_tracks() {
         let queue=Arc::new(Mutex::new(Vec::new()));
         let hub = CarLifeHub {
-            system_voice: None,
+            key_target: Default::default(), system_source: false,
             stop: Arc::new(DialStop::default()),
             input_queue: queue.clone(),
             encoder_size: Arc::new(Mutex::new((1920, 720))),
             keyframe_request: Arc::default(),
         };
+        let engine = Arc::new(crate::shutdown::EngineShutdown::new());
         let mut local_keys = Vec::new();
         for (key, wire_code) in [
             (0x30001, 14), (0x30002, 20), (0x30003, 21), (0x30004, 22),
             (0x30005, 23), (0x30006, 24), (0x30007, 7), (0x30008, 6),
         ] {
             assert_eq!(crate::voice_key::event(key), None);
-            crate::engine::route_display_key(None, key, |k| local_keys.push(k));
+            crate::engine::route_display_key(None, key, |k| local_keys.push(k.usage));
             assert_eq!(local_keys.pop(), Some(key));
-            crate::engine::route_display_key(Some(&hub), key, |k| local_keys.push(k));
+            crate::engine::route_display_key(Some((&hub, &engine)), key, |k| local_keys.push(k.usage));
             assert!(local_keys.is_empty(), "CarWith console key leaked to the local display");
             let packet = queue.lock().remove(0);
             assert!(packet.expires.is_some());
             assert_eq!(packet.bytes, [0, 2, 0, 0, 0, 6, 128, 8, 8, wire_code]);
         }
-        crate::engine::route_display_key(Some(&hub), 0xb5, |k| local_keys.push(k));
-        assert_eq!(local_keys, [0xb5]);
+        crate::engine::route_display_key(None, 0xb5, |k| local_keys.push(k.usage));
+        assert_eq!(local_keys.pop(), Some(0xb5));
+        crate::engine::route_display_key(Some((&hub, &engine)), 0xb5, |_| panic!("unbound skip reached phone"));
         assert!(queue.lock().is_empty());
+        let state = microphone_test_session();
+        hub.key_target.bind(&state);
+        for (usage, code) in [(0xb5, 16), (0xb6, 15)] {
+            let mut mirror = crate::media_key::QueuedKey::from(usage);
+            mirror.source = crate::media_key::skip::Source::Wifi;
+            crate::engine::route_display_key(Some((&hub, &engine)), usage, |_| panic!("HID reached phone"));
+            crate::engine::route_display_key(Some((&hub, &engine)), mirror, |_| panic!("iAP2 reached phone"));
+            let mut packets = queue.lock();
+            assert_eq!(packets.len(), 1);
+            assert_eq!(packets.remove(0).bytes, [0, 2, 0, 0, 0, 6, 128, 8, 8, code]);
+        }
     }
 
     #[tokio::test]
     async fn voice_start_uses_ctrl_protobuf_and_has_an_expiry() {
         let queue=Arc::new(Mutex::new(Vec::new()));
-        let hub=CarLifeHub{system_voice:None,stop:Arc::new(DialStop::default()),input_queue:queue.clone(),
+        let hub=CarLifeHub{key_target:Default::default(),system_source:false,stop:Arc::new(DialStop::default()),input_queue:queue.clone(),
             encoder_size:Arc::new(Mutex::new((1920,720))),keyframe_request:Arc::default()};
         {
             assert!(hub.system_voice_epoch().is_none());
@@ -1513,39 +1743,40 @@ mod tests {
 
     #[test]
     fn phone_keys_preserve_carwith_commands_and_route_other_sources_to_local_call_control() {
+        let engine = Arc::new(crate::shutdown::EngineShutdown::new());
         let queue=Arc::new(Mutex::new(Vec::new()));
-        let mut hub=CarLifeHub{system_voice:None,stop:Arc::new(DialStop::default()),input_queue:queue.clone(),
+        let mut hub=CarLifeHub{key_target:Default::default(),system_source:false,stop:Arc::new(DialStop::default()),input_queue:queue.clone(),
             encoder_size:Arc::new(Mutex::new((1920,720))),keyframe_request:Arc::default()};
         let mut local=Vec::new();
         for (key,code) in [(0xb0020,2),(0xb0026,3)] {
-            crate::engine::route_display_key(None,key,|key|local.push(key));
+            crate::engine::route_display_key(None,key,|key|local.push(key.usage));
             assert_eq!(local.pop(), Some(key));
-            crate::engine::route_display_key(Some(&hub),key,|key|local.push(key));
+            crate::engine::route_display_key(Some((&hub, &engine)),key,|key|local.push(key.usage));
             assert!(local.is_empty());
             let packet=queue.lock().remove(0);
             assert!(packet.expires.unwrap() > std::time::Instant::now());
             assert!(packet.expires.unwrap() <= std::time::Instant::now()+Duration::from_secs(1));
             assert_eq!(packet.bytes,[0,2,0,0,0,6,128,8,8,code]);
         }
-        hub.system_voice=Some(Arc::new(SystemVoiceTarget::default()));
+        hub.system_source=true;
         for key in [0xb0020, 0xb0026] {
-            crate::engine::route_display_key(Some(&hub),key,|key|local.push(key));
+            crate::engine::route_display_key(Some((&hub, &engine)),key,|key|local.push(key.usage));
             assert!(queue.lock().is_empty(),"system CarLife must not receive CarWith phone operations");
             assert_eq!(local.pop(), Some(key));
         }
         for key in [crate::consumer_hid::CARWITH_PHONE_HOOK, crate::consumer_hid::CARWITH_PHONE_DROP] {
-            crate::engine::route_display_key(Some(&hub),key,|key|local.push(key));
+            crate::engine::route_display_key(Some((&hub, &engine)),key,|key|local.push(key.usage));
             assert!(queue.lock().is_empty(),"system CarLife must not receive CarWith-only phone fallback");
             assert!(local.is_empty(),"CarWith-only phone fallback must not reach local call control");
         }
-        hub.system_voice=None;
+        hub.system_source=false;
         for (key,code) in [(crate::consumer_hid::CARWITH_PHONE_HOOK,2),(crate::consumer_hid::CARWITH_PHONE_DROP,3)] {
-            crate::engine::route_display_key(Some(&hub),key,|key|local.push(key));
+            crate::engine::route_display_key(Some((&hub, &engine)),key,|key|local.push(key.usage));
             assert!(local.is_empty());
             assert_eq!(queue.lock().remove(0).bytes,[0,2,0,0,0,6,128,8,8,code]);
         }
         hub.stop.cancel();
-        crate::engine::route_display_key(Some(&hub),0xb0026,|key|local.push(key));
+        crate::engine::route_display_key(Some((&hub, &engine)),0xb0026,|key|local.push(key.usage));
         assert!(queue.lock().is_empty());assert!(local.is_empty());
     }
 
@@ -1565,6 +1796,7 @@ mod tests {
                 session.admitted=missing!=2;session.ready=missing!=3;
             }
             queue.lock().push(QueuedControl{
+                track_owner: None,
                 bytes:build_cmd_frame(0x68008,&[8,2]),touch:None,
                 expires:Some(if missing==4 {std::time::Instant::now()-Duration::from_secs(1)}
                     else {std::time::Instant::now()+Duration::from_secs(1)}),
@@ -1575,8 +1807,11 @@ mod tests {
             assert!(tokio::time::timeout(Duration::from_millis(30),peer.read_u8()).await.is_err(),
                 "unready/expired telephone command was written: {missing}");
         }
-        for code in [2,3] {
-            queue.lock().push(QueuedControl{bytes:build_cmd_frame(0x68008,&[8,code]),touch:None,
+        let engine = Arc::new(crate::shutdown::EngineShutdown::new());
+        state.lock().keys_bound_at = Some(std::time::Instant::now());
+        state.lock().tracks.owner = Arc::downgrade(&engine);
+        for code in [2,3,15,16] {
+            queue.lock().push(QueuedControl{track_owner:(code >= 15).then(|| Arc::downgrade(&engine)),bytes:build_cmd_frame(0x68008,&[8,code]),touch:None,
                 expires:Some(std::time::Instant::now()+Duration::from_secs(1))});
             let mut frame=[0;24];
             tokio::time::timeout(Duration::from_secs(1),peer.read_exact(&mut frame)).await.unwrap().unwrap();
@@ -1726,6 +1961,84 @@ mod tests {
                 (!video_ready && !retired).then_some(SourceReopen::NativeCanvas));
             assert_eq!(deferred.take_ready(&stop, true), None);
         }
+    }
+
+    #[test]
+    fn system_manager_requires_a_new_refusal_after_eight_seconds() {
+        use super::super::SourceReopen;
+        let first = tokio::time::Instant::now();
+        let stop = DialStop::after_receiver_display();
+        let hint = stop.queue_reopen(SourceReopen::ListenerHint).unwrap();
+        assert!(stop.submit_reopen(hint));
+        assert!(!stop.system_listener_refused(hint));
+        stop.finish_reopen(hint);
+        assert!(!stop.begin_system_dial(Some(first), first + Duration::from_millis(7999)));
+        assert!(stop.begin_system_dial(Some(first), first + Duration::from_secs(8)));
+        // A successful boundary dial must never have an actionable ticket.
+        assert!(stop.pending_reopen_ticket(true).is_none());
+        stop.end_listener_refusal();
+        assert!(!stop.begin_system_dial(None, first + Duration::from_secs(9)));
+        let next = first + Duration::from_secs(10);
+        assert!(!stop.begin_system_dial(Some(next), next + Duration::from_secs(7)));
+        assert!(stop.begin_system_dial(Some(next), next + Duration::from_secs(8)));
+        let ticket = stop.queue_reopen(SourceReopen::ListenerManager).unwrap();
+        assert!(stop.submit_reopen(ticket));
+        assert!(stop.system_listener_refused(ticket));
+        // Another TCP connect in progress invalidates even a previously admitted intent.
+        assert!(!stop.begin_system_dial(Some(next), next + Duration::from_secs(9)));
+        assert!(!stop.system_listener_refused(ticket));
+        assert!(stop.queue_reopen(SourceReopen::ListenerManager).is_none());
+    }
+
+    #[test]
+    fn system_manager_deadline_survives_protocol_backoff_and_a_cold_first_launch() {
+        use super::super::SourceReopen;
+        let first = tokio::time::Instant::now();
+        let stop = DialStop::after_receiver_display();
+        // Protocol backoff can delay dial #2 beyond eight seconds, before hint #8.
+        let retry = first + Duration::from_secs(15);
+        assert!(stop.begin_system_dial(Some(first), retry));
+        let cold = stop.queue_reopen(SourceReopen::ListenerManager).unwrap();
+        assert!(stop.submit_reopen(cold));
+        // Android has no recent video yet. Do not keep asking during the same outage.
+        stop.finish_reopen(cold);
+        assert!(!stop.begin_system_dial(Some(first), retry + Duration::from_secs(1)));
+        stop.end_listener_refusal();
+        let sync = watch::Sender::new(VideoSync::Ready);
+        stop.track_reopen_video(Some(&sync));
+        stop.retire_reopen_video();
+        assert!(!stop.begin_system_dial(None, retry));
+        assert!(stop.begin_system_dial(Some(retry), retry + Duration::from_secs(8)));
+        let warm = stop.queue_reopen(SourceReopen::ListenerManager).unwrap();
+        stop.finish_reopen(cold);
+        assert!(stop.submit_reopen(warm));
+        assert!(stop.system_listener_refused(warm));
+    }
+
+    #[test]
+    fn system_manager_only_during_the_same_submitted_listener_refusal() {
+        use super::super::SourceReopen;
+        for reason in [SourceReopen::ListenerManager, SourceReopen::FirstFrame, SourceReopen::Handshake] {
+            let stop = DialStop::after_receiver_display();
+            let ticket = stop.queue_reopen(reason).unwrap();
+            assert!(!stop.system_listener_refused(ticket));
+            assert!(stop.submit_reopen(ticket));
+            assert_eq!(stop.system_listener_refused(ticket), reason == SourceReopen::ListenerManager);
+            assert!(!stop.system_listener_refused(ticket + 1));
+            stop.end_listener_refusal();
+            assert!(!stop.system_listener_refused(ticket));
+            assert_eq!(stop.reopen_ticket_is_current(ticket), reason != SourceReopen::ListenerManager);
+        }
+        let stop = DialStop::after_receiver_display();
+        let ticket = stop.queue_reopen(SourceReopen::ListenerManager).unwrap();
+        stop.end_listener_refusal();
+        assert!(!stop.submit_reopen(ticket));
+        let next = stop.queue_reopen(SourceReopen::ListenerManager).unwrap();
+        assert!(stop.submit_reopen(next));
+        stop.finish_reopen(ticket);
+        assert!(stop.system_listener_refused(next));
+        stop.cancel();
+        assert!(!stop.system_listener_refused(next));
     }
 
     #[test]
@@ -2017,6 +2330,31 @@ mod tests {
         tokio::time::advance(Duration::from_secs(3)).await;
         task.await.unwrap();
         assert!(*trial.borrow() == NativeCanvas::Rejected);
+    }
+
+    #[test]
+    fn carwith_reconnect_rechecks_same_display_after_capability_failure() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let n = calls.clone();
+        let policy = CarWithSourcePolicy::new(move |size, fps| {
+            match n.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                0 => None,
+                1 => Some(((1280, 720), 30)),
+                _ => Some((size, fps)),
+            }
+        });
+        let size = (1920, 1080);
+        let current = policy.subscribe();
+        for expected in [None, Some((1280, 720)), Some(size)] {
+            policy.begin_session();
+            assert!(current.borrow().is_none());
+            for _ in 0..2 {
+                let budget = policy.select(size, 60);
+                assert_eq!(budget.map(|b| b.size), expected);
+                policy.publish(budget);
+            }
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
     }
 
     #[tokio::test]
@@ -3177,7 +3515,7 @@ mod system_plain_tests {
         let stream=TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();let (mut peer,_)=listener.accept().await.unwrap();
         let queue=Arc::new(Mutex::new(Vec::new()));let cancel=Arc::new(Notify::new());
         let writer=tokio::spawn(control(stream,queue.clone(),state.clone(),cancel.clone()));
-        let touch=|action,size,x| QueuedControl{bytes:Vec::new(),expires:None,touch:Some(QueuedTouch::Report(
+        let touch=|action,size,x| QueuedControl{track_owner:None,bytes:Vec::new(),expires:None,touch:Some(QueuedTouch::Report(
             crate::airplay::TouchInput{action,x,y:20,pointers:Vec::new(),mapped_size:None,grant:None},size))};
         queue.lock().push(touch(TOUCH_DOWN,(1280,720),10));assert_eq!(next_frame(&mut peer).await.0,0x68002);
         state.lock().reconfigure(ReceiverDisplay{size:(1600,600),confirmed:true,max_fps:None,preserve_source_canvas:false},&cfg).unwrap();
@@ -3305,6 +3643,17 @@ mod system_plain_tests {
         assert!(tokio::time::timeout(Duration::from_millis(100),cmd.read(&mut byte)).await.is_err(), "early voice must not replay on ready");
         hub.voice_start();hub.release_touch();
         assert_eq!(next_frame(&mut cmd).await,(0x68008,vec![8,33]));
+        use crate::media_key::skip::Source;
+        let engine = Arc::new(crate::shutdown::EngineShutdown::new());
+        let at = std::time::Instant::now();
+        assert_eq!(hub.track_key(&engine, 16, at, Source::Hid), "CMD");
+        assert_eq!(hub.track_key(&engine, 16, at, Source::Bluetooth), "mirror");
+        assert_eq!(hub.track_key(&engine, 16, at, Source::Wifi), "mirror");
+        assert_eq!(hub.track_key(&engine, 16, at, Source::Hid), "CMD");
+        assert_eq!(hub.track_key(&engine, 15, at, Source::Hid), "CMD");
+        for key in [16,16,15] {
+            assert_eq!(next_frame(&mut cmd).await,(0x68008,vec![8,key]));
+        }
         assert!(!hub.system_voice_key(0));
         assert!(hub.system_voice_key(0x22));
         assert!(hub.system_voice_key(0x21));
@@ -3333,7 +3682,7 @@ mod system_plain_tests {
             s.receive(CMD_VIDEO_ENCODER_INIT_DONE,&proto_encoder_info_payload(1280,720,30),&cfg).unwrap();
             Arc::new(Mutex::new(s))
         };
-        let target=SystemVoiceTarget::default();
+        let target=HardKeyTarget::default();
         assert!(!target.queue(0x21));
         let old=ready();target.bind(&old);assert!(target.queue(0x21));
         let old_epoch=target.epoch().unwrap();
@@ -3388,6 +3737,25 @@ mod system_plain_tests {
             DisplayRequest::new(ReceiverDisplay::default()),cfg,state.clone(),Arc::default(),true));
         assert_eq!(next_frame(&mut peer).await,(CMD_HU_PROTOCOL_VERSION,vec![8,3,16,0]));
         (state,peer,task)
+    }
+
+    #[tokio::test(start_paused=true)]
+    async fn replacing_engine_keeps_first_plain_skip_and_drops_the_old_queue() {
+        use crate::media_key::skip::Source::*;
+        let (state, mut peer, task) = source_voice_writer().await;
+        let target = HardKeyTarget::default();
+        target.bind(&state);
+        let old = Arc::new(crate::shutdown::EngineShutdown::new());
+        let at = std::time::Instant::now();
+        assert_eq!(target.track_key(&old, 16, at, Hid, |_| panic!()), "CMD");
+        assert_eq!(target.track_key(&old, 15, at, Hid, |_| panic!()), "CMD");
+        old.finish();
+        let next = Arc::new(crate::shutdown::EngineShutdown::new());
+        assert_eq!(target.track_key(&next, 16, std::time::Instant::now(), Wifi, |_| panic!()), "CMD");
+        assert_eq!(next_frame(&mut peer).await, (0x68008, vec![8,16]));
+        assert!(state.lock().queue_voice(0x21));
+        assert_eq!(next_frame(&mut peer).await, (0x68008, vec![8,33]));
+        task.abort();
     }
 
     #[tokio::test(start_paused=true)]

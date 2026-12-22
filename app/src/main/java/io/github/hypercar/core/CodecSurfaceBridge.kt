@@ -31,7 +31,7 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
     private var clusterSurfaceRef: Surface? = null
     private var clusterWindow = EGL14.EGL_NO_SURFACE
     private var clusterOverlayId = 0
-    private var clusterOverlayVersion = -1L
+    private val clusterOverlay = ClusterOverlayCache()
     private var clusterHasOverlay = false
     private val clusterVertices = ByteBuffer.allocateDirect(16 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
     private val frameSignal = Object()
@@ -49,6 +49,7 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
     private var projectionPendingAtNs = 0L
     private var projectionTimestampNs = 0L
     private val touchFramePriority = MapTouchFramePriority()
+    private val clusterSource = ClusterSourceFrame()
     private val drawPendingProjection = Runnable { synchronized(this) { renderPendingProjectionIfDue() } }
     private val redrawPosition = Runnable {
         synchronized(this) {
@@ -148,7 +149,7 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
 
     // Instrument maps have one synchronous canvas producer. If a draw timed out, latch
     // that outstanding buffer without putting it into the encoder before posting another.
-    fun renderFreshCanvas(pts: Long, paint: (android.graphics.Canvas) -> Unit): Boolean {
+    fun renderFreshCanvas(pts: Long, probe: ClusterPixelProbe.Sample?, paint: (android.graphics.Canvas) -> Unit): Boolean {
         if (canvasFrames.pending && !awaitCanvasFrame(pts, encode = false)) return false
         val surface = input
         val canvas = surface.lockCanvas(null)
@@ -158,15 +159,15 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
             surface.unlockCanvasAndPost(canvas)
             canvasFrames.posted()
         }
-        return awaitCanvasFrame(pts, encode = true)
+        return awaitCanvasFrame(pts, encode = true, probe)
     }
 
-    private fun awaitCanvasFrame(pts: Long, encode: Boolean): Boolean {
+    private fun awaitCanvasFrame(pts: Long, encode: Boolean, probe: ClusterPixelProbe.Sample? = null): Boolean {
         val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(250)
         while (true) {
             val remaining = deadline - System.nanoTime()
             if (remaining <= 0 || available.poll(remaining, TimeUnit.NANOSECONDS) == null) return false
-            if (draw(pts * 1000, true, canvasFrame = true, encode = encode)) return true
+            if (draw(pts * 1000, true, canvasFrame = true, encode = encode, probe = probe)) return true
         }
     }
 
@@ -237,10 +238,13 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
     }
 
     /** Wake a static map when a replacement video stream needs a fresh keyframe. */
-    fun refreshProjectionFrame(run: MapProjectionStatistics.Run) {
+    fun refreshProjectionFrame(run: MapProjectionStatistics.Run, stillCurrent: () -> Boolean) {
         worker?.post {
             synchronized(this) {
-                if (hasFrame) renderProjection(overlayChanged = true, refreshRun = run)
+                // The page or lock state can change while a previous eglSwapBuffers is blocked.
+                if (hasFrame && !projectionRetired && projectionStatistics?.acceptsRefresh(run, stillCurrent) == true) {
+                    renderProjection(overlayChanged = true, refreshRun = run)
+                }
             }
         }
     }
@@ -306,7 +310,7 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
     private fun draw(timeNs: Long, newFrame: Boolean, content: TranscodeRect? = null,
                      sourceWidth: Int = sw, sourceHeight: Int = sh, allowUnchangedMap: Boolean = true,
                      canvasFrame: Boolean = false, encode: Boolean = true,
-                     projectionRun: MapProjectionStatistics.Run? = null): Boolean {
+                     projectionRun: MapProjectionStatistics.Run? = null, probe: ClusterPixelProbe.Sample? = null): Boolean {
         current()
         try {
             if (newFrame) {
@@ -320,6 +324,7 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
                     val timestamp = tex.timestamp
                     if (!allowUnchangedMap && hasFrame && timestamp > 0L && timestamp == projectionTimestampNs) return false
                     projectionTimestampNs = timestamp
+                    clusterSource.latched(timestamp, projectionPendingAtNs)
                 }
                 tex.getTransformMatrix(matrix)
                 hasFrame = true
@@ -353,6 +358,7 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
             }
             GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP,0,4)
             check(GLES20.glGetError()==GLES20.GL_NO_ERROR){"Codec GPU draw failed"}
+            probe?.readBeforeSwap(th)
             check(EGLExt.eglPresentationTimeANDROID(display,window,timeNs))
             // Measure draw preparation and the possibly blocking encoder-surface swap separately.
             // MediaCodec can report the output before eglSwapBuffers returns to the producer.
@@ -371,7 +377,7 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
         if (maxWaitMs <= 0L || latestMapFrameSeq != lastSeq || projectionRetired || failed) return
         val deadline = SystemClock.uptimeMillis() + maxWaitMs
         synchronized(frameSignal) {
-            while (latestMapFrameSeq == lastSeq && !projectionRetired && !failed) {
+            while (latestMapFrameSeq == lastSeq && clusterSource.ready && !projectionRetired && !failed) {
                 val remaining = deadline - SystemClock.uptimeMillis()
                 if (remaining <= 0L) break
                 try {
@@ -384,9 +390,18 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
         }
     }
 
+    @Synchronized fun retireClusterSource() {
+        clusterSource.retire(System.nanoTime())
+        // updateTexImage latches the latest buffer, not necessarily the one which scheduled
+        // this draw. Leave the next attachment's first buffer for its own callback.
+        projectionPending = false
+        worker?.removeCallbacks(drawPendingProjection)
+        synchronized(frameSignal) { frameSignal.notifyAll() }
+    }
+
     /** True when this bridge owns a live map OES texture that can be sampled for cluster output. */
     @Synchronized fun hasLiveMapFrame(): Boolean =
-        !projectionRetired && !failed && hasFrame && texture != null &&
+        !projectionRetired && !failed && hasFrame && clusterSource.ready && texture != null &&
             display != EGL14.EGL_NO_DISPLAY && context != EGL14.EGL_NO_CONTEXT && textureId != 0
 
     /**
@@ -408,6 +423,7 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
         cropV1: Float,
         overlay: Bitmap?,
         overlayVersion: Long,
+        clusterMapNight: Boolean,
     ): Boolean {
         if (!hasLiveMapFrame() || !output.isValid) return false
         val config = eglConfig ?: return false
@@ -416,6 +432,7 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
                 EGL14.eglDestroySurface(display, clusterWindow)
                 clusterWindow = EGL14.EGL_NO_SURFACE
             }
+            clusterOverlay.reset()
             clusterSurfaceRef = output
             clusterWindow = EGL14.eglCreateWindowSurface(display, config, output, intArrayOf(EGL14.EGL_NONE), 0)
             if (clusterWindow == EGL14.EGL_NO_SURFACE) {
@@ -457,10 +474,11 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
                         uniform samplerExternalOES image;
                         uniform sampler2D overlay;
                         uniform bool hasOverlay;
+                        uniform float mapBrightness;
                         varying vec2 t;
                         varying vec2 o;
                         void main() {
-                            vec3 map = texture2D(image, t).rgb;
+                            vec3 map = texture2D(image, t).rgb * mapBrightness;
                             if (hasOverlay) {
                                 vec4 ov = texture2D(overlay, o);
                                 map = ov.rgb + map * (1.0 - ov.a);
@@ -493,7 +511,7 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
                     GLES20.glGenTextures(1, ids, 0)
                     clusterOverlayId = ids[0]
                 }
-                if (clusterOverlayVersion != overlayVersion) {
+                if (clusterOverlay.needsUpload(overlay, overlayVersion)) {
                     GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
                     GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, clusterOverlayId)
                     GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
@@ -501,7 +519,7 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
                     GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
                     GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
                     GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, overlay, 0)
-                    clusterOverlayVersion = overlayVersion
+                    clusterOverlay.uploaded(overlay, overlayVersion)
                 }
                 clusterHasOverlay = true
             } else {
@@ -526,6 +544,7 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
             ))
             clusterVertices.position(0)
             GLES20.glUseProgram(clusterProgram)
+            GLES20.glUniform1f(GLES20.glGetUniformLocation(clusterProgram, "mapBrightness"), clusterMapBrightness(clusterMapNight))
             val pos = GLES20.glGetAttribLocation(clusterProgram, "p")
             val uv = GLES20.glGetAttribLocation(clusterProgram, "uv")
             GLES20.glVertexAttribPointer(pos, 2, GLES20.GL_FLOAT, false, 16, clusterVertices)
@@ -564,6 +583,7 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
         }
         clusterWindow = EGL14.EGL_NO_SURFACE
         clusterSurfaceRef = null
+        clusterOverlay.reset()
     }
 
     /** Stop drawing before the map display is rebound, while leaving its surface valid. */
@@ -599,7 +619,7 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
             // Default EGLDisplay is process-shared: do not eglTerminate other active UI encoders.
             EGL14.eglReleaseThread()
         }
-        clusterWindow=EGL14.EGL_NO_SURFACE;clusterSurfaceRef=null;clusterProgram=0;clusterOverlayId=0;clusterOverlayVersion=-1L
+        clusterWindow=EGL14.EGL_NO_SURFACE;clusterSurfaceRef=null;clusterProgram=0;clusterOverlayId=0;clusterOverlay.reset()
         eglConfig=null
         window=EGL14.EGL_NO_SURFACE;context=EGL14.EGL_NO_CONTEXT;display=EGL14.EGL_NO_DISPLAY
     }

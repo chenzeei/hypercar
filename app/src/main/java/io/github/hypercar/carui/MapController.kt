@@ -40,6 +40,50 @@ object MapController {
     private var mapDisplayId = -1
     internal val fullscreenDisplayId: Int get() = if (mapActive) mapDisplayId else -1
     internal val lastFullscreenFrameAtMs: Long? get() = mapOverlay?.lastFrameAtMs
+    internal val fullscreenEncoder get() = mapCaster.takeIf { fullscreenInputActive }
+    // The request changes before switchingVideoSource or the visible page can change.
+    internal fun stablePageRequest(page: CarTouchPage.Stamp): Any? =
+        pageRequest.get().takeIf { it.fullscreen == page.map && touchPage.snapshot() == page && !switchingVideoSource }
+
+    internal fun redrawIdleMap(current: () -> Boolean) {
+        val overlay = mapOverlay ?: return
+        overlay.refreshFrame { current() && fullscreenInputActive && mapOverlay === overlay }
+    }
+
+    internal suspend fun refreshLockedProjection(
+        target: LockedProjectionProbe.Target, service: android.os.IBinder, probe: LockedProjectionProbe,
+        current: () -> Boolean,
+    ): Boolean = transitions.withLock {
+        if (!current() || switchingVideoSource || target.page != touchPage.snapshot()) return@withLock false
+        val encoder = target.encoder
+        if (target.page.map) {
+            val overlay = mapOverlay ?: return@withLock false
+            val output = target.output ?: return@withLock false
+            if (encoder !== fullscreenEncoder || output.mode != MapPresentation.FULLSCREEN ||
+                output !== MapPreview.currentProjectionOutput() || output.display.id != fullscreenDisplayId) return@withLock false
+            if (!probe.claim(target, current)) return@withLock false
+            if (!SpikeShell.refreshProjectionSurface(service, fullscreenDisplayId, overlay.inputSurface, current)) return@withLock false
+            if (!current() || !encoder.requestProjectionSync(target.binding)) return@withLock false
+            overlay.refreshFrame { current() && fullscreenInputActive && mapOverlay === overlay && mapCaster === encoder }
+        } else {
+            val window = target.home ?: return@withLock false
+            val surface = encoder.encoderSurface ?: return@withLock false
+            if (encoder !== homeCaster || window !== CarHomeWindow.current) return@withLock false
+            if (!probe.claim(target, current)) return@withLock false
+            // A private Presentation owns its Surface locally. Only invalidate its content.
+            if (target.presentation == null) {
+                if (!SpikeShell.refreshProjectionSurface(service, window.displayId, surface, current)) return@withLock false
+            } else if (!target.presentation.active) return@withLock false
+            if (!current() || !encoder.requestProjectionSync(target.binding)) return@withLock false
+            window.root.post {
+                if (current()) {
+                    window.root.invalidate()
+                    window.refreshFrame()
+                }
+            }
+        }
+        true
+    }
 
     internal suspend fun rebindVideoEngine(home: SpikeCaster, engineToken: Long,
                                           trace: MainScreenFirstFrame?, current: () -> Boolean): Boolean =
@@ -88,8 +132,8 @@ object MapController {
         MapPreview.visibleRecoveryCard()?.let { MapRecoveryTarget(pageRequest.get(), it) }
 
     internal suspend fun rebindRetainedCard(output: MapPreview.ProjectionOutput, expected: MapRecoveryTarget,
-                                            sessionCurrent: () -> Boolean, unlocked: () -> Boolean) = transitions.withLock {
-        fun canStart() = sessionCurrent() && unlocked() && homeCaster != null && !mapPausedForLock &&
+                                            sessionCurrent: () -> Boolean, canDetach: () -> Boolean) = transitions.withLock {
+        fun canStart() = sessionCurrent() && canDetach() && homeCaster != null && !mapPausedForLock &&
             !mapActive && !fullscreenRequested && recoveryTarget() == expected
         if (canStart()) MapPreview.rebindRetainedCard(output, sessionCurrent, ::canStart)
     }
@@ -173,6 +217,7 @@ object MapController {
     ): Boolean {
         val appCtx = context.applicationContext
         val provider = MapApps.selected(appCtx) ?: return false
+        if (provider == MapProvider.AMAP_AUTO) return false
         if (stop) {
             if (provider == MapProvider.AMAP) {
                 runCatching {
@@ -304,6 +349,7 @@ object MapController {
                     val label = if (homeOrWork == "home") "home" else "work"
                     "google.navigation:q=${android.net.Uri.encode(label)}"
                 }
+                MapProvider.AMAP_AUTO -> null
             }
         }
         if (destination.isBlank()) return null
@@ -312,6 +358,7 @@ object MapController {
             MapProvider.AMAP -> "androidamap://keywordNavi?sourceApplication=hypercar&keyword=$encoded&style=2"
             MapProvider.BAIDU -> "baidumap://map/navi?query=$encoded&src=hypercar"
             MapProvider.GOOGLE -> "google.navigation:q=$encoded"
+            MapProvider.AMAP_AUTO -> null
         }
     }
 
@@ -361,16 +408,17 @@ object MapController {
         }
     }
 
-    internal suspend fun recoverMapAfterUnlock(action: MapUnlockRecovery.Action, current: () -> Boolean): Boolean =
+    internal suspend fun recoverMapAfterUnlock(action: MapUnlockRecovery.Action, canStart: () -> Boolean,
+                                              current: () -> Boolean): Boolean =
         transitions.withLock {
-            if (!current() || !mapPausedForLock || mapActive || homeCaster == null) return@withLock false
+            if (!current() || !mapPausedForLock || mapActive || homeCaster == null || !canStart()) return@withLock false
             if (action == MapUnlockRecovery.Action.OFFER_RETRY) {
                 lockState.value = LockState.RETRY
-                HyperCarRepo.log("CARUI-MAP: 解锁后自动恢复未出帧，保留首页并允许重试")
+                HyperCarRepo.log("CARUI-MAP: 解锁后未确认地图窗口与画面均已恢复，保留首页并允许重试")
             } else {
                 lockState.value = LockState.RECOVERING
                 val result = try {
-                    MapPreview.recoverCardAfterUnlock(action, current)
+                    MapPreview.recoverCardAfterUnlock(action, current, canStart) ?: return@withLock false
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (error: Exception) {
@@ -437,7 +485,7 @@ object MapController {
 
         val plan = CarUiCaster.plan
         val c = SpikeCaster(width = W, height = H, fps = plan.fps, bitrate = plan.bitrate, tag = "CARUI-MAP", preferredCodec = home.actualCodec, receiverRateLimited = home.receiverRateLimited,
-            independentOutput = if (CarUiCaster.isYadeaSource) CarUiCaster::offerYadeaVideo else null,
+            independentOutput = CarUiCaster.independentOutput(),
             encoderMode = home.encoderMode, engineToken = home.videoEngineToken, projectionTimestamps = true)
         mapCaster = c
         val trace = home.firstFrameTrace?.fullscreen()
@@ -484,10 +532,10 @@ object MapController {
                 cleanupFailed("未等到全屏地图的编码首帧")
                 return "继续显示地图卡片"
             }
-            if (provider == MapProvider.AMAP) imeDiagnostics = MapImeDiagnostics(id)
+            if (MapPreview.projectedProvider.value == MapProvider.AMAP) imeDiagnostics = MapImeDiagnostics(id)
             home.setPushing(false)
             home.setSuspended(true)
-            CarUiCaster.yadeaVideoPageChanged()
+            CarUiCaster.independentVideoPageChanged()
             c.reportVideoSize()
             c.setPushing(true)
             overlay.startPerformanceSampling()
@@ -496,7 +544,8 @@ object MapController {
             if (c.videoEngineToken != 0L) overlay.refreshFrame()
             report("pushing")
             CarUiCaster.cancelRetiredHomeTouches()
-            return "ok display=$id（保留${ctx.getString(provider.labelRes)}任务）"
+            val displayed = MapPreview.projectedProvider.value ?: provider
+            return "ok display=$id（保留${ctx.getString(displayed.labelRes)}任务）"
         } catch (cancelled: CancellationException) {
             report("cancelled")
             observedOverlay?.stopPerformanceSampling()
@@ -546,7 +595,7 @@ object MapController {
         mapDisplayId = -1
         mapOverlay?.stopPerformanceSampling()
         mapCaster?.setPushing(false)
-        if (mapActive) CarUiCaster.yadeaVideoPageChanged()
+        if (mapActive) CarUiCaster.independentVideoPageChanged()
         // Publish the home touch canvas before releasing the home encoder.
         homeCaster?.reportVideoSize()
         homeCaster?.setSuspended(false)
@@ -828,7 +877,7 @@ object MapController {
     }
 
     private fun receiverBlocksMap(): Boolean =
-        !CarUiCaster.isYadeaSource && CarReceiverUi.state.value.limits.blockMapApp
+        !CarUiCaster.usesIndependentOutput && CarReceiverUi.state.value.limits.blockMapApp
 
     private fun inject(displayId: Int, action: Int, x: Int, y: Int, downTimeMs: Long,
                        frame: CarTouchFrame? = null, admission: IMapCardTouchAdmission) {
@@ -873,7 +922,9 @@ object MapController {
     }
 
     /** Stop projection only; retain the map display, task, route and native camera. */
-    suspend fun stop() = transitions.withLock {
+    suspend fun stop(claim: () -> Boolean = { true }): Boolean = transitions.withLock {
+        // A page switch or map recovery can hold this lock past a frame timeout.
+        if (!claim()) return@withLock false
         pageRequest.set(PageRequest(false))
         mapOverlay?.stopPerformanceSampling()
         mapCaster?.setPushing(false)
@@ -895,6 +946,7 @@ object MapController {
         lockState.value = LockState.NORMAL
         MapPreview.pauseInstrumentMapForLock(false)
         nextLockRestoreAt = 0L
+        true
     }
 
     private fun stopImeDiagnostics() {

@@ -31,6 +31,7 @@ internal class RfcommTransport<S : Closeable>(
     }
 
     internal val registration = registrations.incrementAndGet()
+    internal var audiMib3Attempt = 0L
     // Optional ownership check for queued endpoints, including DETECT successors.
     @Volatile private var endpointOwner: (() -> Boolean)? = null
     fun bindEndpointOwner(current: () -> Boolean) { endpointOwner = current }
@@ -50,6 +51,7 @@ internal class RfcommTransport<S : Closeable>(
     }
     @Volatile private var firstPairTarget: (() -> Boolean)? = null
     fun bindFirstPairTarget(isCurrent: () -> Boolean) { firstPairTarget = isCurrent }
+    val firstPairPending: Boolean get() = firstPairTarget != null
     val firstPairTargetIsCurrent: Boolean get() = firstPairTarget?.invoke() != false
     fun completeFirstPair(): Boolean {
         val target = firstPairTarget ?: return false
@@ -69,6 +71,67 @@ internal class RfcommTransport<S : Closeable>(
     private enum class GuardedAdmission { ADMITTED, READ_PENDING, REVOKED }
     private data class IoState(val end: End? = null, val writeCommitted: Boolean = false, val readPending: Boolean = false)
     private val io = AtomicReference(IoState())
+
+    // A paired receiver can complete the handshake before it wakes the app.
+    // Keep only the four session milestones, scoped to this exact socket.
+    private class StandbySteps(
+        val arrival: RfcommStamp, val peer: String, val current: () -> Boolean,
+        val record: (RfcommStamp, BluetoothStep) -> Unit,
+    ) {
+        private val pending = linkedSetOf<BluetoothStep>()
+        private var claimed = false
+        private var owner: RfcommStamp? = null
+
+        @Synchronized fun observe(step: BluetoothStep) {
+            if (!current()) return
+            val stamp = owner
+            if (stamp != null) record(stamp, step) else if (!claimed) pending.add(step)
+        }
+
+        @Synchronized fun claim(stamp: RfcommStamp, target: String?) {
+            if (claimed || stamp.attempt == 0L) return
+            claimed = true
+            if (current() && arrival.isForCarSelection(stamp.carSelection) &&
+                io.github.hypercar.bluetooth.CarTargetPolicy.acceptsIncoming(target, peer)) {
+                owner = stamp
+                // The journal timestamps these at adoption, not at the original wire time.
+                if (pending.isNotEmpty()) record(stamp, BluetoothStep.STANDBY_REPLAY)
+                pending.forEach { record(stamp, it) }
+            }
+            pending.clear()
+        }
+    }
+
+    @Volatile private var standbySteps: StandbySteps? = null
+
+    fun prepareStandbySteps(arrival: RfcommStamp, peer: String, current: () -> Boolean,
+                            record: (RfcommStamp, BluetoothStep) -> Unit) {
+        if (arrival.attempt == 0L) {
+            standbySteps = StandbySteps(arrival, peer, { current() && io.get().end == null }, record)
+        }
+    }
+
+    fun claimStandbySteps(stamp: RfcommStamp, target: String?) {
+        standbySteps?.claim(stamp, target)
+    }
+
+    fun sessionSteps(
+        origin: RfcommStamp?,
+        admitted: RfcommStamp,
+        current: () -> Boolean,
+        record: (RfcommStamp, BluetoothStep) -> Unit,
+    ): (BluetoothStep) -> Unit {
+        // Standby can wake a new attempt. A socket already attributed to a
+        // previous attempt must never borrow the admission's new attempt ID.
+        if (admitted.attempt == 0L) {
+            val standby = standbySteps ?: return {}
+            return standby::observe
+        }
+        if (origin != null && origin.attempt != 0L && origin.attempt != admitted.attempt) return {}
+        // The transport can still be the registered owner while close() is pending.
+        return { step -> if (current() && io.get().end == null) record(admitted, step) }
+    }
+
     private val closingSocket = AtomicBoolean()
     private val afterClose = AtomicReference<(() -> Unit)?>(null)
     @Volatile private var submittedSynchronization = 0L
@@ -129,7 +192,14 @@ internal class RfcommTransport<S : Closeable>(
     fun sendMfiControl(engine: Iap2LinkEngine, bytes: ByteArray, nowMillis: Long, awaitAck: Boolean,
                        result: Boolean, drain: () -> IOException?): Boolean {
         val accepted = try {
-            commitMfi { engine.sendMfiControl(bytes, nowMillis, awaitAck, result) }
+            // A queued AA05 may still be waiting for a transmit window. Capture its
+            // logical link so a delayed write cannot authorize a DETECT successor.
+            val attempt = audiMib3Attempt
+            val source = endpointSource
+            commitMfi {
+                engine.sendMfiControl(bytes, nowMillis, awaitAck, result,
+                    if (result && attempt > 0) ({ source.markAudiSuccessWritten(attempt) }) else null)
+            }
         } catch (cancelled: InterruptedIOException) {
             if (result) engine.mfiLog?.invoke("MFi RFCOMM cancelled id=0xaa05 before_enqueue")
             throw cancelled

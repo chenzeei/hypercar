@@ -1,11 +1,50 @@
 package io.github.hypercar.session
 
+import io.github.hypercar.headunit.HeadUnitProfile
 import io.github.hypercar.headunit.HeadUnitProfiles
 import io.github.hypercar.settings.CarWithDisplay
 import org.junit.Assert.*
 import org.junit.Test
 
 class CarLifeSourcePolicyTest {
+    @Test fun onlyGatewayTrackSkipsBypassThePhonePlayer() {
+        for (source in listOf("carwith", "system_carlife", "car_ui", "other")) {
+            for (usage in listOf(0xb5, 0xb6, 0xcd, 0xb0, 0xb1, 0xb3, 0xb4, 0xcf, 0xb0020, 0x100b5)) {
+                assertEquals("$source/$usage", source in listOf("carwith", "system_carlife") &&
+                    usage in listOf(0xb5, 0xb6), CarLifeSourcePolicy.nativeTrackKey(source, usage))
+            }
+        }
+    }
+
+    @Test fun carPlusCallSwitchDoesNotChangeOtherSourcesOrMicrophonePolicy() {
+        fun enabled(source: String, provider: CarWithSourceProvider?, system: Boolean = false) =
+            CarLifeSourcePolicy.allowsCallAudio(source, system, true, provider, carPlusCalls = false)
+        assertFalse(enabled("carwith", CarWithSourceProvider.Oppo, true))
+        assertTrue(CarLifeSourcePolicy.allowsCallAudio("carwith", false, true, CarWithSourceProvider.Oppo))
+        assertTrue(enabled("carwith", CarWithSourceProvider.Xiaomi))
+        assertTrue(enabled("system_carlife", CarWithSourceProvider.Oppo, true))
+        assertFalse(enabled("system_carlife", CarWithSourceProvider.Oppo))
+        assertFalse(enabled("car_ui", null, true))
+    }
+
+    @Test fun carPlusDisabledForOneProfileDoesNotDisableAnotherProfile() {
+        val prefs = mapOf(CarLifeSourcePolicy.carPlusCallKey("bmw_id85") to false)
+        fun enabled(profile: String) = CarLifeSourcePolicy.allowsCallAudio("carwith", false, true,
+            CarWithSourceProvider.Oppo, prefs[CarLifeSourcePolicy.carPlusCallKey(profile)] ?: true)
+        assertFalse(enabled("bmw_id85"))
+        assertTrue(enabled("bmw_id9"))
+    }
+
+    @Test fun callMuteKeyIsScopedToProfileAndActualSource() {
+        fun key(profile: String, source: String, provider: CarWithSourceProvider? = null) =
+            CarLifeSourcePolicy.callMuteKey(profile, source, provider)
+        val oppo = key("bmw_id85", "carwith", CarWithSourceProvider.Oppo)
+        assertNotEquals(oppo, key("bmw_id9", "carwith", CarWithSourceProvider.Oppo))
+        assertNotEquals(oppo, key("bmw_id85", "carwith", CarWithSourceProvider.Xiaomi))
+        assertNotEquals(oppo, key("bmw_id85", "system_carlife"))
+        assertEquals(key("bmw_id85", "car_ui"), key("bmw_id85", "car_ui", CarWithSourceProvider.Oppo))
+    }
+
     @Test fun receiverThemeOnlyTargetsXiaomiAndTheSystemCarLifeEngine() {
         assertTrue(CarLifeSourcePolicy.receiverTheme("carwith", CarWithSourceProvider.Xiaomi))
         assertTrue(CarLifeSourcePolicy.receiverTheme("system_carlife", null))
@@ -116,6 +155,19 @@ class CarLifeSourcePolicyTest {
         assertFalse(CarLifeSourcePolicy.recoverMissingFirstFrame("carwith", HeadUnitProfiles.BMW_ID85, xiaomi))
         assertFalse(CarLifeSourcePolicy.recoverMissingFirstFrame("carwith", generic, CarWithSourceProvider.Oppo))
         assertFalse(CarLifeSourcePolicy.recoverMissingFirstFrame("system_carlife", generic, xiaomi))
+    }
+
+    @Test fun honorWatchdogRequiresId9AndTheSystemEngine() {
+        fun enabled(source: String = "system_carlife", profile: HeadUnitProfile = HeadUnitProfiles.BMW_ID9,
+                    maker: String = "Honor", engine: String? = HonorCarLifeShortcut.ENGINE) =
+            CarLifeSourcePolicy.recoverHonorFirstFrame(source, profile, maker, engine)
+        assertTrue(enabled())
+        assertFalse(enabled(source = "carwith"))
+        assertFalse(enabled(profile = HeadUnitProfiles.BMW_ID85))
+        assertFalse(enabled(profile = HeadUnitProfiles.GENERIC))
+        assertFalse(enabled(maker = "vivo"))
+        assertFalse(enabled(engine = HonorCarLifeShortcut.BAIDU))
+        assertFalse(enabled(engine = null))
     }
     @Test fun carWithPrewarmUsesTheReceiverCacheOrTheDefaultCanvas() {
         val manual = 2880 to 900
