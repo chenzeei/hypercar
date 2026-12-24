@@ -39,7 +39,9 @@ internal object CarHotspotReconnect {
 
     /** Final check after scanning and shell setup, also used by channel retries.
      * The caller holds the ctrl publisher's monitor through requestNetwork. */
-    class LiveJoinGate(private val replacingCredentials: Boolean, private val allowStation: Boolean) {
+    class LiveJoinGate(private val replacingCredentials: Boolean, private val allowStation: Boolean,
+                       private val singleSubmission: Boolean = false) {
+        private var submitted = false
         var stationPending = false
             private set
         var invitationPending = false
@@ -47,12 +49,13 @@ internal object CarHotspotReconnect {
 
         fun submit(stationMatches: () -> Boolean, verifiedInvite: () -> Boolean,
                    current: () -> Boolean, request: () -> Unit): Boolean {
-            if (stationPending || invitationPending || !current()) return false
+            if ((singleSubmission && submitted) || stationPending || invitationPending || !current()) return false
             if (!replacingCredentials) {
                 stationPending = allowStation && stationMatches()
                 invitationPending = verifiedInvite()
                 if (stationPending || invitationPending || !current()) return false
             }
+            submitted = true
             request()
             return true
         }
@@ -522,6 +525,17 @@ internal object CarHotspotReconnect {
 
         fun latestFreshCredentials(): CarPlayEndpoint? = synchronized(lock) {
             newestPendingCredentials() ?: latestReceivedCredentials?.takeIf { canQueue(it) && eligibleCredentials(it) }
+        }
+
+        // offer() commits under this lock before the diagnostic publisher updates the late
+        // address. At FD transfer the newest queued report on this exact link wins.
+        fun handoffReport(route: AirplayTarget, published: CarPlayEndpoint?): CarPlayEndpoint? = synchronized(lock) {
+            if (closed || route.sourceGeneration == null || !route.sourceIsCurrent) return@synchronized null
+            fun matches(e: CarPlayEndpoint) = e.sourceGeneration === route.sourceGeneration &&
+                e.airPlayPort in 1..65535 && e.ipAddresses.isNotEmpty() &&
+                (e.verifiedAirplayNetworkHandle == null || e.verifiedAirplayNetworkHandle == route.verifiedNetworkHandle) &&
+                canQueue(e)
+            pending.lastOrNull { matches(it.endpoint) }?.endpoint ?: published?.takeIf(::matches)
         }
 
         fun hasPendingActivation(): Boolean = synchronized(lock) {

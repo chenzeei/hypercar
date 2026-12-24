@@ -724,10 +724,8 @@ impl Controller {
                     offers.finish_before_setup(attempt, OfferResult::Rejected, "no usable local bidirectional telephony codec".into());
                     continue;
                 }
-                let _priority = crate::aux_setup::speech106(&session.info).then(|| {
-                    stop.call_pending.send_replace(true);
-                    CallPriority(&stop.call_pending)
-                });
+                stop.call_pending.send_replace(true);
+                let call_priority = CallPriority(&stop.call_pending);
                 // A live call has priority over the optional assistant microphone lease.
                 if let Some(probe) = &session.params.microphone_probe { probe.request(false); }
                 let mut attempted_borrow = None;
@@ -740,7 +738,9 @@ impl Controller {
                         guard = stop.main_transition.lock() => guard,
                     };
                     let grant = *ownership.borrow_and_update();
-                    if grant.owned { break Ok((transition, grant.losses, None)); }
+                    if grant.owned && session.resource.modes.lock().call_can_use_main_audio() {
+                        break Ok((transition, grant.losses, None));
+                    }
                     if let Some(lease) = session.resource.borrow_for_call(&mut attempted_borrow, trace, ||
                         !stop.requested.load(Ordering::Acquire) && crate::call_audio::check_phone_endpoint(local.as_raw_fd()).is_ok()).await {
                         let grant = *ownership.borrow_and_update();
@@ -842,6 +842,10 @@ impl Controller {
                     session.control.close();
                     break;
                 }
+                // The call stream is gone and phone clearance is confirmed. Waiting
+                // for permanent media ownership must not block a fresh speech borrow.
+                // main_transition still serializes the pause/restore handoff.
+                drop(call_priority);
                 if cleanup.restore {
                     transition.call_restore_trace = Some(trace);
                     if borrow.is_some() {
@@ -1944,7 +1948,7 @@ impl Session {
         let capture = mic_probe::InputSession { control: &self.control, factory: self.factory.as_ref(),
             shared: &self.shared, host: &self.params.car_ip, port: self.params.airplay_port };
         let learn_sender_port = crate::airplay::is_diplay_receiver(&self.info);
-        crate::emit_log(&format!("MIC-PROBE: armed declared shared type100 {format:?}; waiting for an explicit capture request"));
+        crate::emit_log(&format!("MIC-PROBE: role=speechRecognition armed declared shared type100 {format:?}; waiting for an explicit capture request"));
         let mut cleanup = Cleanup::default();
         let mut voice_wait = None;
         let mut handled = 0;
@@ -1971,7 +1975,7 @@ impl Session {
             if capture_deadline.is_some_and(|deadline| deadline <= now) {
                 handled = generation;
                 trigger.finish(generation);
-                crate::emit_log("MIC-PROBE: capture start timed out waiting for main audio transition");
+                crate::emit_log("MIC-PROBE: role=speechRecognition capture start timed out waiting for main audio transition");
                 continue;
             }
             let mut media_wake = std::pin::pin!(mix_input.wake.notified());
@@ -1993,7 +1997,7 @@ impl Session {
                 if cleanup.shared_input.is_some() && attempts >= SHARED_CLEANUP_ATTEMPTS {
                     // The receiver may still own the shared type100 slot. Exiting
                     // this session avoids colliding with it by reopening media.
-                    crate::emit_log("MIC-PROBE: shared input cleanup unconfirmed; ending control for session recovery");
+                    crate::emit_log("MIC-PROBE: role=speechRecognition shared input cleanup unconfirmed; ending control for session recovery");
                     self.control.close();
                     break;
                 }
@@ -2023,7 +2027,7 @@ impl Session {
                             binding.use_shared(generation);
                         }
                         awaiting_capture = None;
-                        crate::emit_log("MIC-PROBE: type107 refused and retired; trying declared shared type100");
+                        crate::emit_log("MIC-PROBE: role=speechRecognition type107 refused and retired; trying declared shared type100");
                     }
                     IndependentResult::CleanupUnconfirmed | IndependentResult::Stopped => break,
                     _ => {
@@ -2063,11 +2067,12 @@ impl Session {
                     return Err("capture superseded".into());
                 }
                 voice_wait = Some(SharedVoiceWait::start(mix_input));
-                let lease = self.resource.begin_recognition().await.ok_or("recognition resource denied or superseded")?;
+                let lease = self.resource.begin_recognition(|| trigger.generation() == generation
+                    && !stop.requested.load(Ordering::Acquire) && !*stop.call_pending.borrow()).await.ok_or("recognition resource denied or superseded")?;
                 cleanup.main_transition = Some(transition);
                 cleanup.lease = Some(Lease::Speech(lease.clone()));
                 let valid = || self.resource.speech_valid(&lease);
-                if trigger.generation() != generation || stop.requested.load(Ordering::Acquire) || !valid() {
+                if trigger.generation() != generation || stop.requested.load(Ordering::Acquire) || *stop.call_pending.borrow() || !valid() {
                     return Err("capture superseded after recognition grant".into());
                 }
                 self.pause_main(commands, &mut cleanup, true).await?;
@@ -2084,8 +2089,8 @@ impl Session {
             let revoked = matches!(&cleanup.lease, Some(Lease::Speech(lease)) if !self.resource.speech_valid(lease));
             duplex::release(mix_input, Some(generation), revoked || stop.requested.load(Ordering::Acquire) || self.control.is_closed());
             match result {
-                Ok(stats) => crate::emit_log(&format!("MIC-PROBE: shared type100 stopped packets={} decoded_samples={}", stats.packets, stats.samples)),
-                Err(error) => crate::emit_log(&format!("MIC-PROBE: shared type100 stopped: {error}")),
+                Ok(stats) => crate::emit_log(&format!("MIC-PROBE: role=speechRecognition shared type100 stopped packets={} decoded_samples={}", stats.packets, stats.samples)),
+                Err(error) => crate::emit_log(&format!("MIC-PROBE: role=speechRecognition shared type100 stopped: {error}")),
             }
             attempts = 0;
             retry_at = tokio::time::Instant::now();
@@ -2316,7 +2321,7 @@ impl Cleanup {
         }
         if let Some((input, id)) = self.shared_input {
             if let Err(error) = mic_probe::close(&session.control, input, id).await {
-                crate::emit_log(&format!("MIC-PROBE: shared type100 cleanup pending: {error}"));
+                crate::emit_log(&format!("MIC-PROBE: role=speechRecognition shared type100 cleanup pending: {error}"));
                 return false;
             }
             self.shared_input = None;
@@ -2348,14 +2353,15 @@ async fn start(kind:Kind,session:&Arc<Session>,input:&Arc<Input>,epoch:u64,stop:
     let binding = tail.and_then(|(turn, _)| input.speech_capture.get().map(|b| (b, turn)));
     let shared = || binding.is_some_and(|(b, turn)| b.uses_shared(turn));
     let split = kind == Kind::Speech && crate::aux_setup::speech106(&session.info) && !shared();
-    let interrupted = || split && (*stop.call_pending.borrow() || shared());
-    if split && (interrupted() || transition.as_ref().is_some_and(|state| state.call_media_paused)) {
+    let interrupted = || kind == Kind::Speech && (*stop.call_pending.borrow() || (split && shared()));
+    if interrupted() || (split && transition.as_ref().is_some_and(|state| state.call_media_paused)) {
         return Err(StartError::Refused("call or duplex capture has priority".into()));
     }
     let lease=match kind {
         Kind::Speech=>{
             if !split { crate::opus_encode::OpusEncoder::new(kind.rate(),kind.spf()).map_err(|e|StartError::Failed(e.to_string()))?; }
-            Lease::Speech(session.resource.begin_speech(input.user_initiated()).await.ok_or_else(||StartError::Refused("speech resource denied or superseded".into()))?)
+            Lease::Speech(session.resource.begin_speech_if(input.user_initiated(), ||
+                input.speech_epoch_is(epoch) && !stop.requested.load(Ordering::Acquire) && !interrupted()).await.ok_or_else(||StartError::Refused("speech resource denied or superseded".into()))?)
         }
         Kind::Navigation=>{
             let lease = session.resource.modes.lock().navigation_audio()
@@ -2408,6 +2414,12 @@ async fn start(kind:Kind,session:&Arc<Session>,input:&Arc<Input>,epoch:u64,stop:
     let reply_current = |lane: &Pending| !stop.requested.load(Ordering::Acquire) && !interrupted() &&
         !lane.duplex && lane.epoch == epoch && input.route(kind, lane) == Route::Independent;
     let reply_live = || reply_current(&input.lanes[index(kind)].lock()) && session.control.while_session_live(|| ()).is_some();
+    // A cancelled grant still needs its own cleanup, but must never pause
+    // main media or allocate a stream for the next INIT.
+    if kind == Kind::Speech && (!reply_live() || !lease.valid(session)) {
+        cleanup.run(kind, session, commands, allocated, false).await;
+        return Err(StartError::Refused("speech superseded during grant".into()));
+    }
     let tail_check = |write: &mut dyn FnMut() -> std::io::Result<usize>| {
         let lane = input.lanes[index(kind)].lock();
         if !reply_current(&lane) { return None; }
@@ -2424,7 +2436,7 @@ async fn start(kind:Kind,session:&Arc<Session>,input:&Arc<Input>,epoch:u64,stop:
             tokio::select! {
                 _ = inits.wait_for(|&current| current != epoch) => {},
                 _ = stop.wait() => {},
-                _ = calls.wait_for(|&pending| pending), if split => {},
+                _ = calls.wait_for(|&pending| pending) => {},
                 _ = async {
                     if let Some((turn, probe)) = tail {
                         let mut changes = probe.subscribe();
@@ -2486,7 +2498,7 @@ async fn start(kind:Kind,session:&Arc<Session>,input:&Arc<Input>,epoch:u64,stop:
     match result {
         Ok(crate::aux_setup::OpenedStream { mut output, stream_id, pending_duck, close_state }) => {
             cleanup.close_state = close_state;
-            if !lease.valid(session) || split && !reply_live() {
+            if !lease.valid(session) || kind == Kind::Speech && !reply_live() {
                 drop(output);cleanup.close=true;
                 cleanup.run(kind,session,commands,allocated,false).await;
                 return Err(StartError::Refused("resource changed during SETUP".into()));
@@ -2520,7 +2532,7 @@ async fn start(kind:Kind,session:&Arc<Session>,input:&Arc<Input>,epoch:u64,stop:
             cleanup.close_state=error.cleanup_state;
             if error.cleanup_confirmed {allocated[index(kind)].store(0,Ordering::Release);}
             let cleaned=cleanup.run(kind,session,commands,allocated,false).await;
-            if split && !reply_live() || error.withdrawn && kind == Kind::Speech {Err(StartError::Refused(error.to_string()))}
+            if kind == Kind::Speech && (!reply_live() || error.withdrawn) {Err(StartError::Refused(error.to_string()))}
             else if error.withdrawn {Err(StartError::NavigationDeferred)}
             else if let Some(grant) = navigation {Err(StartError::NavigationFailed(grant.clone(), error.to_string()))}
             else if cleaned {Err(StartError::Failed(error.to_string()))}

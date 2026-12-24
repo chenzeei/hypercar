@@ -52,7 +52,8 @@ object RustCoreBridge {
         fun onCarWithReopenForEngine(attempt: Long, startup: Boolean, ticket: Long, hintOwner: Long) {}
         fun onPipeline(json: String) {}
         fun onEventChannel(rtsp: Long, uptime: Long, cause: String, videoTcp: String) {}
-        fun onCarLifeMedia(json: String) {}
+        fun onCarLifeMedia(json: String, artwork: ByteArray? = null) {}
+        fun onCarLifeStatus(status: Int) {}
         fun onCarWithNavigation(token: Long, json: String) {
             io.github.hypercar.navigation.CarWithNavigation.receive(token, json)
         }
@@ -62,6 +63,7 @@ object RustCoreBridge {
 
         /** 车机日夜模式（AirPlay setNightMode）：true = 夜间。 */
         fun onNightMode(night: Boolean)
+        fun prepareCarWithDialer(): java.util.function.BooleanSupplier? = null
         fun onReceiverUi(kind: String, payload: String) {}
         /** Consumer media usage, or a CarConsoleKey event when the projected source is the local UI. */
         fun onMediaKey(usage: Int) {}

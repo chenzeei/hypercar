@@ -323,6 +323,9 @@ internal class WifiIap2Protocol(
         }
         // Metadata only: never log CSM certificate/challenge/signature payloads.
         engine.onFrameReceived = { ctl, seq, ack, session, size -> trace("RX", ctl, seq, ack, session, size) }
+        engine.onId9SyncReply = { sessions ->
+            if (tracedFrames <= 128) log("LINK ID9 SYN|ACK reply_sessions=$sessions")
+        }
         engine.onWifiSynAckConfirmation = { detail ->
             if (tracedFrames <= 128) log("LINK $synAckConfirmationLabel final SYN|ACK $detail")
         }
@@ -334,7 +337,11 @@ internal class WifiIap2Protocol(
             }
             deviceUuidLink.connect()
             peerSynSeen = true
-            if (audiMib3) onPeerSynAccepted()
+            if (audiMib3) {
+                // Ignore a reflected startup DETECT until the first SYN/ACK is confirmed.
+                engine.deferInitialDetectEcho = true
+                onPeerSynAccepted()
+            }
             log("LINK sessions=${sync.sessions.joinToString { "${it.id}/${it.kind}/${it.version}" }} peerWindow=${sync.maxOutgoing} localWindow=32 maxLength=${sync.maxLength} retry=${sync.retransmissionTimeoutMillis} maxRetries=${sync.maxRetransmissions} ack=${sync.acknowledgementTimeoutMillis} maxCumAck=${sync.maxAcknowledgements}")
         }
     }
@@ -342,11 +349,15 @@ internal class WifiIap2Protocol(
     fun screenSetupAccepted() {
         if (!audiMib3 || screenSetupSeen) return
         screenSetupSeen = true
+        // Once screen SETUP is accepted, peer DETECT is no longer an early probe:
+        // echo it so MIB3 proceeds to its SYN. Keeping the defer forever leaves the
+        // Wi-Fi iAP2 link at phase=LINK and prevents 0x5000/0x5001 NowPlaying.
+        engine.deferInitialDetectEcho = peerSynSeen
         if (peerSynSeen) log("LINK startup DETECT skipped: peer SYN already accepted")
     }
 
     fun tryQueueStartupDetect(enqueue: () -> Boolean): Boolean {
-        if (!screenSetupSeen || startupDetectTaken || peerSynSeen || engine.hasPartialInput || failed) return false
+        if (!screenSetupSeen || startupDetectTaken || peerSynSeen || engine.hasEchoedDetect || engine.hasPartialInput || failed) return false
         startupDetectTaken = enqueue()
         return startupDetectTaken
     }
@@ -694,15 +705,24 @@ internal class WifiIap2Protocol(
             return
         }
         lastReceivedMessage = id
+        if (id == 0x415a && !callControlEnabled) log("CALL-DIAL: id=0x415a result=control_disabled")
         if (callControlEnabled && Iap2CallCommand.handles(id)) {
             val generation = callCommandGeneration
             val command = if (generation != null) Iap2CallCommand.parse(id, frame.body) else null
+            if (id == 0x415a) {
+                val result = when {
+                    generation == null -> "not_ready"
+                    command == null -> "invalid_fields_or_destination"
+                    else -> "parsed"
+                }
+                log("CALL-DIAL: id=0x415a result=$result")
+            }
             if (command != null && generation != null) {
                 onCallCommand(command, firstIngressAtMillis) {
                     callCommandGeneration == generation && destinationTransportCurrent(generation)
                 }
             }
-            if (seen.add(id)) log("CALL-CONTROL: id=0x${id.toString(16)} dispatch=${command != null}")
+            if (id != 0x415a && seen.add(id)) log("CALL-CONTROL: id=0x${id.toString(16)} dispatch=${command != null}")
             return
         }
         if (id == Iap2MessageIds.START_NOW_PLAYING_UPDATES) receivedNowPlayingStarts++

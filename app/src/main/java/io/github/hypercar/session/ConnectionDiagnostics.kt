@@ -110,6 +110,7 @@ class ConnectionDiagnostics(private val clockMillis: () -> Long) {
         var endedUptime: Long? = null,
         var transport: Transport? = null,
         var latestRadio: WifiRadioSample? = null,
+        var systemCarLifeEngine: String? = null,
         val earlyInbound: ArrayDeque<Pair<String, Long>> = ArrayDeque(),
         val acl: LinkedHashMap<String, AclEdges> = linkedMapOf(),
         var admittedAclWake: AclWake? = null,
@@ -181,6 +182,10 @@ class ConnectionDiagnostics(private val clockMillis: () -> Long) {
     }
     private val mediaProcess = java.util.UUID.randomUUID()
     private var serial = 0L
+    private var clearedThrough = 0L
+
+    /** Keep live protocol state, but do not republish attempts that predate a log clear. */
+    @Synchronized internal fun clearLogHistory() { clearedThrough = serial }
     private val history = ArrayDeque<Attempt>()
     // RFCOMM workers must not wait for media history formatting or the journal monitor.
     // Only publish/retire, one step update and copying bounded counters use this lock.
@@ -300,7 +305,13 @@ class ConnectionDiagnostics(private val clockMillis: () -> Long) {
                     t.mediaKeyEvents.putIfAbsent("first_mapped_touch", event) == null
                 first || firstMapped
             }
-            "feedback_timeout", "feedback_error" -> {
+            "source_video_packet", "source_video_sync", "source_video_reset", "source_round_end" -> {
+                if (parts[2].substringBefore(' ') != "source_attempt=$id") return false
+                if ((t.mediaKeyEvents[kind]?.at ?: -1L) > at) return false
+                t.mediaKeyEvents[kind] = event
+                true
+            }
+            "control_read_end", "feedback_timeout", "feedback_error" -> {
                 t.mediaKeyEvents.putIfAbsent("first_$kind", event)
                 t.mediaKeyEvents["last_$kind"] = event
                 true
@@ -325,6 +336,7 @@ class ConnectionDiagnostics(private val clockMillis: () -> Long) {
 
     @Synchronized internal fun mediaSummaries(): Map<String, String> = buildMap {
         for (attempt in history) {
+            if (attempt.id <= clearedThrough) continue
             val transport = attempt.transport?.takeIf { it.hasMediaEvents() || it.firstLinkObservations.isNotEmpty() } ?: continue
             val key = "$mediaProcess/${attempt.id}/${transport.engine}"
             put(key, "ATTEMPT#${attempt.id} process=$mediaProcess engine=${transport.engine} profile=${attempt.profile} " +
@@ -393,6 +405,13 @@ class ConnectionDiagnostics(private val clockMillis: () -> Long) {
         return attempt.id
     }
 
+    @Synchronized fun systemCarLifeSource(id: Long, engine: String?) {
+        val attempt = history.lastOrNull()?.takeIf { it.id == id && it.ended == null } ?: return
+        attempt.systemCarLifeEngine = engine?.takeIf { name ->
+            name.length in 1..160 && name.all { it.isLetterOrDigit() || it == '.' || it == '_' }
+        } ?: "unknown"
+    }
+
     @Synchronized fun mark(id: Long, stage: Stage, detail: String = "") {
         val a = history.lastOrNull()?.takeIf { it.id == id && it.ended == null } ?: return
         val elapsed = (clockMillis() - a.started).coerceAtLeast(0)
@@ -421,7 +440,7 @@ class ConnectionDiagnostics(private val clockMillis: () -> Long) {
         }
     }
 
-    @Synchronized fun report(): List<String> = history.map { a ->
+    @Synchronized fun report(): List<String> = history.filter { it.id > clearedThrough }.map { a ->
         val elapsed = ((a.ended ?: clockMillis()) - a.started).coerceAtLeast(0)
         val milestones = a.reached.entries.joinToString(",") { (stage, ms) -> "$stage@${ms}ms" }
         val notes = a.notes.entries.joinToString("; ") { (stage, note) -> "$stage:$note" }
@@ -436,6 +455,7 @@ class ConnectionDiagnostics(private val clockMillis: () -> Long) {
             "classic_iap2_started=${Stage.IAP2_STARTED in a.reached} iap2_parameters=${Stage.IAP2_PARAMETERS in a.reached} " +
             "receiver_display=unknown receiver_audio=unknown " +
             "last=${a.reached.keys.last()} milestones=[$milestones] notes=[$notes] " +
+            (a.systemCarLifeEngine?.let { "video_source=system_carlife carlife_engine=$it " } ?: "") +
             acl + bluetooth + (a.transport?.let { it.summary() + " " } ?: "") + "reason=${a.reason}"
     }
 

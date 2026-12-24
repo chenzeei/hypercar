@@ -61,6 +61,22 @@ class WifiIap2ProtocolTest {
         car.ready()
         assertFalse(second.third())
     }
+    @Test fun formattedDialIsSessionScopedAndLogsNoDestination() {
+        val car = Car(profileId = "bmw_id85")
+        car.ready()
+        fun dial(number: String) = car.message(0x415a, Iap2Csm.u8(0, 0) + Iap2Csm.string(1, number))
+        dial("+1 (555) 010-0012")
+        dial("555;010")
+        val command = car.callCommands.single()
+        assertEquals(Iap2CallCommand.Dial("+15550100012"), command.command)
+        assertTrue(command.current())
+        assertTrue(car.logs.any { "CALL-DIAL" in it && "result=parsed" in it })
+        assertTrue(car.logs.any { "invalid_fields_or_destination" in it })
+        assertFalse(car.logs.any { "555" in it && "CALL-DIAL" in it })
+        car.protocol.end()
+        assertFalse(command.current())
+    }
+
     @Test fun dtmfPreservesFirstIngressAcrossRawLinkAndControlMessageFragments() {
         for (splitControlMessage in listOf(false, true)) {
             val car = Car(profileId = "bmw_id85")
@@ -1227,13 +1243,28 @@ class WifiIap2ProtocolTest {
         assertFalse(car.protocol.tryQueueStartupDetect { attempts++; false })
         assertEquals(1, attempts)
         assertTrue(car.protocol.tryQueueStartupDetect { true })
-        assertTrue(car.protocol.feed(Iap2LinkEngine.MARKER, car.time++).isEmpty())
+        assertArrayEquals(Iap2LinkEngine.MARKER, car.protocol.feed(Iap2LinkEngine.MARKER, car.time++))
         car.protocol.screenSetupAccepted()
         assertFalse(car.protocol.tryQueueStartupDetect { true })
         val reinvited = Car(profileId = "audi_mib3")
         assertFalse(reinvited.protocol.tryQueueStartupDetect { true })
         reinvited.protocol.screenSetupAccepted()
         assertTrue(reinvited.protocol.tryQueueStartupDetect { true })
+    }
+
+    @Test fun audiDetectSplitAcrossSetupReplacesTheStartupProbeAndDoesNotRestartSyn() {
+        val car = Car(profileId = "audi_mib3")
+        val marker = Iap2LinkEngine.MARKER
+        assertTrue(car.protocol.feed(marker.copyOf(3), car.time++).isEmpty())
+        car.protocol.screenSetupAccepted()
+        assertFalse(car.protocol.tryQueueStartupDetect { true })
+        assertArrayEquals(marker, car.protocol.feed(marker.copyOfRange(3, marker.size), car.time++))
+        assertFalse(car.protocol.tryQueueStartupDetect { true })
+        val sync = Iap2LinkEngine.SynchronizationPayload(5, 2048, 3000, 30, 700, 3,
+            listOf(Iap2LinkEngine.SessionDescriptor(car.controlSession, 0, 2)))
+        val response = car.feed(packet(0x80, car.sequence, 0, body = sync.encode())).single()
+        assertTrue(car.protocol.feed(marker, car.time++).isEmpty())
+        assertEquals(listOf(0x1d00), messages(car.feed(packet(0x40, car.sequence, response.seq))).map { it.messageId })
     }
 
     @Test fun audiMib3KeepsAnEarlySynSplitAcrossScreenSetupWithoutSendingDetect() {
@@ -3078,6 +3109,8 @@ class WifiIap2ProtocolTest {
             val echo = car.feed(packet(0x80, car.sequence, 0, body = offer.encode())).single()
             assertEquals(if (accepted) sessions else listOf(control, file),
                 Iap2LinkEngine.SynchronizationPayload.decode(echo.body)?.sessions)
+            val replyLog = car.logs.single { it.startsWith("LINK ID9 SYN|ACK reply_sessions=") }
+            assertEquals(accepted, "234/2/1" in replyLog)
             val data = packet(0x40, car.sequence + 1, echo.seq, ea.id, Iap2Csm.encode(0x1d01))
             val first = messages(car.feed(data))
             if (accepted) {
