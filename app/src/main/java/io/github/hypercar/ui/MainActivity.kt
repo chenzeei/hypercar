@@ -134,6 +134,7 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         resumedCount.incrementAndGet()
+        connectIfNeededOnResume()
     }
 
     override fun onPause() {
@@ -224,9 +225,8 @@ class MainActivity : ComponentActivity() {
         connectOnResume = true
     }
 
-    /** 每次进入前台自动等同于点一次「启动连接」。 */
-    override fun onResume() {
-        super.onResume()
+    /** 每次进入前台自动等同于点一次「启动连接」。由上面唯一的 onResume 调用。 */
+    private fun connectIfNeededOnResume() {
         if (!connectOnResume) return
         connectOnResume = false
         // 已有会话时不重复发起（否则会重启正在等待的协商）；手动停止后的 10 分钟暂停期内也不打扰。
