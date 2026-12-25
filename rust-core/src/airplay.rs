@@ -749,6 +749,11 @@ async fn negotiate_connection(
         return Err("SETUP 未返回 eventPort".to_string());
     }
     if let Some(requested) = &p.carwith_display {
+        if !p.system_carlife_source {
+            if let Some(source) = crate::carwith_source::phase_for_display(requested) {
+                channel.enable_carwith_startup(source);
+            }
+        }
         let projection = p.pipeline.lock().viewport_projection;
         let (width, height) = if !current_info {
             (0, 0)
@@ -776,7 +781,7 @@ async fn negotiate_connection(
     let (ev_r, ev_w) = event_stream.into_split();
     let mut initial_modes = if ccnc {
         channel.enable_ccnc_keep_alive_diagnostics();
-        emit_log(&format!("HYUNDAI-CCNC: RTSP#{} type=110 keepAlive opcode=2 body=0B first_delay_ms={} period_ms={} receiver_stats={:?} forced_stats={} experiment=401",
+        emit_log(&format!("HYUNDAI-CCNC: RTSP#{} type=110 keepAlive opcode=2 body=0B first_delay_ms={} period_ms={} receiver_stats={:?} forced_stats={} experiment=497",
             channel.trace_id(), crate::screen::CCNC_FIRST_KEEPALIVE_MS, crate::screen::KEEPALIVE_INTERVAL_MS,
             info.get("keepAliveSendStatsAsBody").and_then(Value::as_bool), p.keep_alive_stats));
         crate::modes::Modes::ccnc_initial(&info, p.enable_audio)
@@ -819,7 +824,7 @@ async fn negotiate_connection(
     let main_screen_id = display_uuid.clone().unwrap_or_else(|| "6E4E3B31-0E5B-4A8F-9F1B-2C5D7E9A0C11".into());
     let reply_display = main_screen_id.clone();
     let reply_owner = screen_owned.clone();
-    let retained_screen = !p.screen_resource_lifecycle;
+    let retained_screen = !p.screen_resource_lifecycle || ccnc;
     // Startup claims also update the pump gate. Track the last UI notification separately
     // so a local regrant is published before the next incoming focus or page request.
     let last_ui_owner = std::sync::atomic::AtomicBool::new(screen_owned.load(std::sync::atomic::Ordering::Acquire));
@@ -908,7 +913,7 @@ async fn negotiate_connection(
         let m2pro_screen = (m2pro_endpoint && (command_type == "changeModes" ||
             (command_type == "requestUI" && crate::receiver_ui::main_target(&command, Some(&reply_display)))))
             .then(|| modes.screen_grant_generation());
-        if matches!(command_type, "changeModes" | "requestUI") {
+        if matches!(command_type, "changeModes" | "requestUI") || (ccnc && command_type == "modesChanged") {
             let prefix = event_trace.as_deref().unwrap_or("MODES:");
             emit_log(&format!("{prefix} event applied type={} {}; reply_bytes={} RTSP#{rtsp_id} screenGrant={}",
                 command_type,modes.diagnostics(),response.as_ref().map_or(0, |r| r.body.len()),
@@ -2047,8 +2052,10 @@ mod shutdown_tests {
     }
 
     #[tokio::test]
-    async fn wifi_station_mac_is_scoped_to_real_bmw_and_invalid_addresses_fall_back() {
+    async fn wifi_station_mac_is_scoped_to_bmw_and_ccnc_and_invalid_addresses_fall_back() {
         for (bmw,mbux,id9,model,mac,expected) in [
+            (false,false,false,"ccNC",Some("06:12:34:56:78:90"),"06:12:34:56:78:90"),
+            (false,false,false,"ccNC",Some("02:00:00:00:00:00"),"phone"),
             (true,false,false,"MGU",Some("06:12:34:56:78:90"),"06:12:34:56:78:90"),
             (false,false,false,"MGU",Some("06:12:34:56:78:90"),"phone"),
             (true,true,false,"MGU",Some("06:12:34:56:78:90"),"phone"),
@@ -2073,7 +2080,7 @@ mod shutdown_tests {
                     peer.write_all(&body).await.unwrap();
                 }
             });
-            setup_and_read_info(&control,"phone","name",1234,true,Value::dict(vec![("model",Value::str(model))]),mbux,id9,false,bmw,false,false,None,mac, None, SessionOptions::default()).await.unwrap();
+            setup_and_read_info(&control,"phone","name",1234,true,Value::dict(vec![("model",Value::str(model))]),mbux,id9,false,bmw,false,false,None,mac, None, SessionOptions { ccnc: model == "ccNC", ..Default::default() }).await.unwrap();
             server.await.unwrap();
         }
     }
@@ -6219,6 +6226,7 @@ fn retired_info_cannot_supply_auxiliary_audio_formats_or_latency() {
 
 #[derive(Default)]
 struct SessionOptions {
+    ccnc: bool,
     id9_instrument: bool,
     request_receiver_stats: bool,
     bmw_mgu: bool,
@@ -6229,6 +6237,7 @@ struct SessionOptions {
 impl SessionOptions {
     fn for_receiver(p: &AirplayParams) -> Self {
         Self {
+            ccnc: p.ccnc_startup(),
             request_receiver_stats: p.request_receiver_stats,
             id9_instrument: p.head_unit_profile == "bmw_id9" && p.id9_screen_bootstrap && !p.desktop_receiver,
             bmw_mgu: p.head_unit_profile == "bmw_id85" && !p.skip_bluetooth_handoff && !p.desktop_receiver,
@@ -6241,7 +6250,7 @@ impl SessionOptions {
 async fn setup_and_read_info(
     channel: &Arc<RtspChannel>, device_id: &str, device_name: &str, timing_port: u16, encrypted: bool, previous_info: Value, mbux: bool, id9: bool, media_compat: bool, bmw: bool, prefer_hevc: bool, propose_buffered: bool, cleanup: Option<&mut crate::negotiation_cleanup::NegotiationCleanup>, network_mac: Option<&str>, cluster: Option<crate::cluster_screen::Offer>, options: SessionOptions,
 ) -> Result<(Value, SessionInfo, bool, bool), String> {
-    let SessionOptions { id9_instrument, request_receiver_stats, bmw_mgu, local_focus, wireless_box } = options;
+    let SessionOptions { id9_instrument, request_receiver_stats, bmw_mgu, local_focus, wireless_box, ccnc } = options;
     let request_receiver_stats = request_receiver_stats && !wireless_box;
     let prefer_hevc = prefer_hevc && !wireless_box;
     let cluster = cluster.filter(|_| !wireless_box);
@@ -6259,7 +6268,7 @@ async fn setup_and_read_info(
             fields.retain(|(key, _)| matches!(key.as_str(),
                 Some("deviceID" | "macAddress" | "name" | "model" | "sourceVersion" | "timingPort" | "sessionUUID" | "et")));
         }
-        if bmw && !id9 && !mbux && use_box_bootstrap(true, &previous_info) {
+        if (ccnc && encrypted) || (bmw && !id9 && !mbux && use_box_bootstrap(true, &previous_info)) {
             if let Some(mac) = network_mac.and_then(valid_station_mac) {
                 if let Some((_,value)) = fields.iter_mut().find(|(key,_)|key.as_str()==Some("macAddress")) {
                     *value = Value::str(&mac);
@@ -7356,7 +7365,7 @@ async fn negotiate_buffered_audio(channel: &Arc<RtspChannel>, factory: &Arc<dyn 
     let uri = crate::rtsp_uri::audio_uri(&p.car_ip, p.airplay_port);
     let anchor_uri = if is_bmw_id9 { channel.absolute_session_uri().map(str::to_owned) } else { None };
     let codec = AudioCodec::BufferedAac;
-    let encoder = match crate::aac::AacEncoder::at_rate(codec.rate()) {
+    let encoder = match crate::aac::AacEncoder::realtime(codec.rate()) {
         Ok(encoder) => encoder,
         Err(error) => { emit_log(&format!("BUFFERED-AUDIO: type103 encoder unavailable: {error}")); return None; }
     };
@@ -7389,6 +7398,8 @@ async fn negotiate_buffered_audio(channel: &Arc<RtspChannel>, factory: &Arc<dyn 
         let data = tokio::time::timeout(Duration::from_secs(3), connect).await
             .map_err(|_| "TCP connect deadline")?.map_err(|e| e.to_string())?
             .ok_or("network-bound TCP connection failed")?;
+        let _ = data.set_nodelay(true);
+        let _ = crate::traffic_qos::configure_cs4(&data);
         let connect_ms = connect_started.elapsed().as_millis();
         let control = crate::buffered_control::BufferedControl::new(
             channel.clone(), uri, anchor_uri, codec.rate(), codec.spf() as u32, is_bmw_id9);
@@ -8077,7 +8088,7 @@ fn spawn_event_dispatcher(
                 "changeModes" => {
                     // The event reader dispatches the return only after writing its business ACK.
                     if let Some(token) = msg.screen_reset.as_ref() {
-                        if screen_lifecycle.is_none() {
+                        if screen_lifecycle.as_ref().is_none_or(|s| s.params.ccnc_startup()) {
                             crate::screen::request_return_sync(&pipeline, control.trace_id(), "screen_return", Some(token));
                         } else if modes.lock().m2pro_return.is_some() &&
                             !crate::screen::request_return_sync(&pipeline, control.trace_id(), "forceKeyFrame", Some(token)) {
@@ -8093,6 +8104,21 @@ fn spawn_event_dispatcher(
                     }
                     mode_feedback.schedule(ModeFeedback::Snapshot(msg.received_at));
                 }
+                "modesChanged" => {
+                    if let Some(token) = msg.screen_reset.as_ref() {
+                        if screen_lifecycle.as_ref().is_none_or(|s| s.params.ccnc_startup()) {
+                            crate::screen::request_return_sync(&pipeline, control.trace_id(), "screen_return", Some(token));
+                        }
+                    }
+                    if let Some(release) = msg.main_audio_return {
+                        control.confirm_receiver_audio_return(&modes, release.epoch);
+                    }
+                    if screen_lifecycle.as_ref().is_some_and(|s| s.params.ccnc_startup()) {
+                        mode_feedback.schedule(ModeFeedback::ReceiverModesChanged(msg.received_at));
+                    }
+                }
+                "audioZcdStatusChanged" | "startAudioLatencyMeasurement" |
+                "stopAudioLatencyMeasurement" | "SetRouteChangeState" | "speakerIdentification" => {}
                 "requestUI" => {
                     log_ui_command(&command);
                     if !crate::receiver_ui::main_target(&command, main_uuid.as_deref()) { continue; }
@@ -8278,23 +8304,40 @@ fn spawn_event_dispatcher(
 /// stop event dispatch (Wi-Fi iAP2 certificate exchange, touch and forceKeyFrame).
 /// A watch channel keeps only the latest snapshot while a previous response is pending.
 #[derive(Clone, Copy)]
-enum ModeFeedback { Snapshot(std::time::Instant), RequestUi(std::time::Instant), ReclaimAudio(u64) }
+enum ModeFeedback {
+    Snapshot(std::time::Instant),
+    ReceiverModesChanged(std::time::Instant),
+    RequestUi(std::time::Instant),
+    ReclaimAudio(u64),
+}
 
 #[derive(Clone, Copy, Default)]
 struct PendingModeFeedback {
     audio_return: Option<u64>,
     snapshot_at: Option<std::time::Instant>,
     request_ui_at: Option<std::time::Instant>,
+    suppress_feedback: bool,
 }
 
 impl PendingModeFeedback {
     fn update(&mut self, feedback: ModeFeedback) {
         // A UI or app-state update must not supersede a main-audio claim.
         match feedback {
-            ModeFeedback::RequestUi(at) => self.request_ui_at = Some(at),
+            ModeFeedback::RequestUi(at) => {
+                self.request_ui_at = Some(at);
+                self.suppress_feedback = false;
+            }
             ModeFeedback::Snapshot(at) => {
                 self.snapshot_at = Some(at);
                 self.request_ui_at = None;
+                self.suppress_feedback = false;
+            }
+            ModeFeedback::ReceiverModesChanged(at) => {
+                self.snapshot_at = Some(at);
+                self.request_ui_at = None;
+                if self.audio_return.is_none() {
+                    self.suppress_feedback = true;
+                }
             }
             ModeFeedback::ReclaimAudio(epoch) => {
                 *self = Self { audio_return: Some(epoch), ..Default::default() };
@@ -8349,7 +8392,7 @@ fn spawn_mode_feedback(
             if let Some(session) = screen_lifecycle.as_ref() {
                 let result = tokio::select! {
                     _ = stop.notified() => return,
-                    result = session.reconcile_resource_with_ui(&modes, audio_return, feedback.request_ui_at) => result,
+                    result = session.reconcile_resource_with_options(&modes, audio_return, feedback.request_ui_at, feedback.suppress_feedback) => result,
                 };
                 if let Err(error) = result {
                     session.params.pipeline.lock().video_stream="FAILED".into();

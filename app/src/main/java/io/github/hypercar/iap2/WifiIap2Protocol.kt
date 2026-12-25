@@ -19,6 +19,7 @@ internal class WifiIap2Protocol(
     private val deviceName: String = "HyperCar",
     private val onMediaKey: (Int, Long, () -> Boolean) -> Unit = { _, _, _ -> },
     private val nowPlayingProvider: () -> Iap2NowPlaying = { Iap2NowPlaying() },
+    instrumentEvent: (io.github.hypercar.session.InstrumentEvent) -> Unit = {},
     private val nowPlayingArtworkProvider: () -> Iap2NowPlaying = nowPlayingProvider,
     private val onSeek: (Long, Iap2NowPlayingTrack, () -> Boolean) -> Unit = { _, _, _ -> },
     private val nowPlayingTrack: () -> Iap2NowPlayingTrack = { nowPlayingProvider().track() },
@@ -103,7 +104,10 @@ internal class WifiIap2Protocol(
             val generation = outputGeneration
             onSeek(position, track) { phase == "READY" && outputGeneration == generation &&
                 destinationTransportCurrent(generation) && current() }
-        }, artworkSnapshot = nowPlayingArtworkProvider)
+        }, artworkSnapshot = nowPlayingArtworkProvider,
+        displayCurrent = Iap2NowPlayingSource::displayCurrent,
+        onStart = { instrumentEvent(io.github.hypercar.session.InstrumentEvent.WifiStart) },
+        onWrittenUpdate = { instrumentEvent(io.github.hypercar.session.InstrumentEvent.WifiWritten) })
     @Volatile private var mediaControlPending = false
     private val artworkOutput = object : Iap2NowPlayingSession.QueuedOutput {
         override fun queueMetadata(metadata: ByteArray, progressOnly: Boolean, canStart: () -> Boolean,
@@ -164,7 +168,8 @@ internal class WifiIap2Protocol(
     private val hudReplayHistory = HudReplayHistory()
     private val receiverTripCache = if (profileId in setOf("bmw_id85", "bmw_id6", "bmw_id9"))
         RouteGuidanceSession.ReceiverTripCache() else null
-    private var navigation = RouteGuidanceSession(hudReplayHistory, receiverTripCache, log = log)
+    private val includeJunctionGeometry = profileId == "audi_mib3"
+    private var navigation = RouteGuidanceSession(hudReplayHistory, receiverTripCache, includeJunctionGeometry, log = log)
     private val destination = Iap2DestinationSession(log) { destinationTransportCurrent(outputGeneration) }
     private val subscriptions = Iap2StatusSubscriptions(log = log, deviceName = deviceName,
         callState = callSample, observeCalls = { callStateSource?.setSubscribed(it) }, wifi = true, clock = callClock,
@@ -312,7 +317,7 @@ internal class WifiIap2Protocol(
             verifiedMfiKey = null
             authenticated = false
             subscriptions.reset()
-            navigation = RouteGuidanceSession(hudReplayHistory, receiverTripCache, log = log)
+            navigation = RouteGuidanceSession(hudReplayHistory, receiverTripCache, includeJunctionGeometry, log = log)
             phase = "LINK"
             // Replacing an unconfirmed offer must not extend the initial handshake indefinitely.
             awaitingFreshSyn = trigger != Iap2LinkEngine.SYN_REPLACEMENT
@@ -944,6 +949,7 @@ internal class WifiIap2Protocol(
         navigation.declareReceiveSupport(peer)
         declareDestinationReceiveSupport(peer)
         subscriptions.identifyLibraryPeer(peer)
+        subscriptions.declareCallStateUpdateSupport(peer.declaredReceiveIds.takeIf { peer.validMessageLists })
         subscriptions.identify(peer.model, peer.manufacturer)
         cancelStaleOutput()
         updateDestinationTarget()

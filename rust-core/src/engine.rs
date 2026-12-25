@@ -312,7 +312,13 @@ pub(crate) fn route_display_key(
     let key = input.usage;
     if let Some(code) = crate::media_key::skip::hard_key(key) {
         if let Some((hub, engine)) = gateway {
-            let route = hub.track_key(engine, code, input.received_at, input.source);
+            let action = if hub.is_system_source() {
+                crate::prepare_samsung_track(key, input.received_at)
+            } else { None };
+            let route = hub.track_key(engine, code, input.received_at, input.source, action.as_ref().map(|(id, _)| *id));
+            if route == "Samsung" {
+                if let Some((_, action)) = action { crate::run_media_key(action); }
+            }
             crate::emit_hid_log(&format!("MEDIA-KEY: native source={:?} key={code} route={route}", input.source));
         } else if input.source == crate::media_key::skip::Source::Hid {
             // Local iAP2 already goes to MusicBridge. A gateway key cannot fall through here.
@@ -436,9 +442,13 @@ pub async fn run_engine(
                 let carwith = !cfg.system_carlife_source;
                 let headset = cfg.m2pro_headset_candidate();
                 let source_pipeline = pipeline.clone();
+                let source_claims = audio_claim_tx.clone();
+                let source_claim_generation = receiver_audio_generation.clone();
+                let source_box_media = box_media.clone();
                 tasks.spawn(async move {
                     // Keep channel senders and the hub alive for the entire source task.
                     let _input = crate::carwith_source::InputLease(hub);
+                    let mut user_resume = CarLifeUserResume::default();
                     while let Some((ev, origin)) = life_events.recv().await {
                         if headset {
                             let verified = source_pipeline.lock().m2pro_verified;
@@ -452,6 +462,7 @@ pub async fn run_engine(
                             CarLifeEvent::SourceReset { .. } => {
                                 let epoch = source_pipeline.lock().invalidate_external_video();
                                 *carwith_touch_size.lock() = (0, 0);
+                                user_resume.reset();
                                 crate::emit_carlife_media("", None);
                                 crate::emit_carwith_navigation(navigation_token, None, true, None);
                                 let _ = voice_keys.send(crate::voice_key::RESET.into());
@@ -467,9 +478,31 @@ pub async fn run_engine(
                             }
                             CarLifeEvent::VideoReplay => {let _=vtx.send(SourceEvent::ReplayVideoSource);}
                             CarLifeEvent::MediaInfo(json, art) => crate::emit_carlife_media(&json, art.as_deref()),
-                            CarLifeEvent::NowPlayingStatus(status) => crate::emit_carlife_status(status),
+                            CarLifeEvent::NowPlayingStatus(status) => {
+                                crate::emit_carlife_status(status);
+                                let modes = source_pipeline.lock().touch_modes.upgrade();
+                                if let Some(modes) = modes {
+                                    let (screen_owned, audio_owned) = {
+                                        let current = modes.lock();
+                                        (current.screen_owned(), current.audio_owned())
+                                    };
+                                    if user_resume.observe(origin, status, screen_owned, audio_owned) {
+                                        let intent = PlaybackIntent::play(&source_claim_generation);
+                                        let at = std::time::Instant::now();
+                                        if let Some(state) = &source_box_media {
+                                            state.lock().play(intent, at);
+                                            emit_log(&format!("AUDIO-RESOURCE: CarLife user resume claim queued status={status} box=true"));
+                                        } else if source_claims.try_send((intent, at)).is_err() {
+                                            emit_log("AUDIO-RESOURCE: CarLife user resume claim queue rejected");
+                                        } else {
+                                            emit_log(&format!("AUDIO-RESOURCE: CarLife user resume claim queued status={status}"));
+                                        }
+                                    }
+                                }
+                            }
                             CarLifeEvent::NavigationReset => {
                                 // The command connection closed, including retries of the same source.
+                                user_resume.reset();
                                 crate::emit_carlife_media("", None);
                                 crate::emit_carwith_navigation(navigation_token, None, true, None);
                             }
@@ -1687,6 +1720,10 @@ async fn audio_pump(
                     } else { 0 };
                     let plan = crate::audio_pacing::plan_recovery(scheduled.into_std(), now.into_std(), mix_rate, ready_media, recent);
                     (plan.recovered, plan.skipped, plan.discard, plan.first_due)
+                } else if missed > 0 &&
+                    out.as_ref().is_some_and(|audio| audio.uses_buffered_aac_worker() && audio.owns_audio()) {
+                    let plan = crate::audio_pacing::plan_buffered_recovery(scheduled.into_std(), now.into_std(), mix_rate, ready_media);
+                    (plan.recovered, plan.skipped, plan.discard, plan.first_due)
                 } else { (0, missed, missed.min(ready_media as u64) as usize, current_due) };
                 let recovery_deadline = (recovered != 0).then(|| first_due + crate::audio_pacing::RECOVERY_DEADLINE);
                 pacing.costs.wake.observe(crate::audio_pacing::StageSpan::from_end(
@@ -2084,7 +2121,11 @@ pub(crate) async fn video_pump(
                             }
                             next.set_viewport_revision(viewport_revision);
                             converted.clear();
-                            next.set_resource_grant(modes.clone(), revision, state.m2pro_transport());
+                            if next.is_retained_lifecycle() {
+                                next.set_retained_modes(modes.clone());
+                            } else {
+                                next.set_resource_grant(modes.clone(), revision, state.m2pro_transport());
+                            }
                             if let Some((w,h)) = pending_size.take() { next.set_size(w,h); }
                             video_pipeline.lock().video_stream="READY".into();
                             next.activate_keyframe_trace();
@@ -3275,6 +3316,39 @@ pub(crate) fn forward_headset_audio(event: &CarLifeEvent, verified: bool, mut se
     }
 }
 
+#[derive(Default)]
+struct CarLifeUserResume {
+    paused: bool,
+}
+
+impl CarLifeUserResume {
+    fn reset(&mut self) { self.paused = false; }
+
+    // Only a live explicit pause followed by live audible playback on the owned
+    // CarPlay screen counts as a user play; cached attach/reconnect state and stop do not.
+    fn observe(&mut self, origin: FrameOrigin, status: u8, screen_owned: bool, audio_owned: bool) -> bool {
+        if origin != FrameOrigin::Live {
+            return false;
+        }
+        match status {
+            2 => {
+                self.paused = true;
+                false
+            }
+            0 => {
+                self.paused = false;
+                false
+            }
+            1 => {
+                let resume = self.paused && screen_owned && !audio_owned;
+                self.paused = false;
+                resume
+            }
+            _ => false,
+        }
+    }
+}
+
 fn fresh_audio_claim(
     first: (PlaybackIntent, std::time::Instant),
     pending: &mut mpsc::Receiver<(PlaybackIntent, std::time::Instant)>,
@@ -3307,6 +3381,39 @@ fn fresh_audio_claim(
 mod audio_intent_tests {
     use super::*;
     use crate::{bplist::Value, modes::Modes};
+
+    #[test]
+    fn carlife_user_resume_requires_pause_and_owned_screen() {
+        let mut resume = CarLifeUserResume::default();
+        assert!(!resume.observe(FrameOrigin::Live, 3, true, false));
+        assert!(!resume.observe(FrameOrigin::Live, 1, true, false));
+        assert!(!resume.observe(FrameOrigin::Live, 2, true, false));
+        assert!(!resume.observe(FrameOrigin::Live, 3, true, false));
+        assert!(resume.observe(FrameOrigin::Live, 1, true, false));
+        assert!(!resume.observe(FrameOrigin::Live, 1, true, false));
+        assert!(!resume.observe(FrameOrigin::Live, 2, true, false));
+        assert!(!resume.observe(FrameOrigin::Live, 1, false, false));
+        assert!(!resume.observe(FrameOrigin::Live, 2, true, false));
+        assert!(!resume.observe(FrameOrigin::Live, 1, true, true));
+        assert!(!resume.observe(FrameOrigin::Live, 0, true, false));
+        assert!(!resume.observe(FrameOrigin::Live, 1, true, false));
+        assert!(!resume.observe(FrameOrigin::Live, 2, true, false));
+        resume.reset();
+        assert!(!resume.observe(FrameOrigin::Live, 1, true, false));
+    }
+
+    #[test]
+    fn carlife_cached_pause_on_reconnect_does_not_reclaim_on_automatic_pcm() {
+        let mut resume = CarLifeUserResume::default();
+        // Reconnect replays a cached pause (status=2) before live non-silent PCM arrives automatically.
+        assert!(!resume.observe(FrameOrigin::Cached, 2, true, false));
+        assert!(!resume.observe(FrameOrigin::Live, 3, true, false));
+        assert!(!resume.observe(FrameOrigin::Live, 1, true, false));
+        // A genuine live pause followed by live playback still reclaims receiver audio.
+        assert!(!resume.observe(FrameOrigin::Live, 2, true, false));
+        assert!(!resume.observe(FrameOrigin::Cached, 1, true, false));
+        assert!(resume.observe(FrameOrigin::Live, 1, true, false));
+    }
 
     #[test]
     fn ccnc_continuous_media_keeps_one_ticket_through_slow_setup() {

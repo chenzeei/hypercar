@@ -182,6 +182,13 @@ object SettingsStore {
         get() = p().getString(KEY_HEAD_UNIT, "bmw_id85") ?: "bmw_id85"
         set(v) = p().edit().putString(KEY_HEAD_UNIT, v).apply()
 
+    var mhi2qClusterFps: Int
+        get() = if (p().getInt("mhi2q_cluster_fps", 15) == 30) 30 else 15
+        set(value) {
+            require(value == 15 || value == 30)
+            p().edit().putInt("mhi2q_cluster_fps", value).apply()
+        }
+
     var hcp3Trial: Hcp3Trial
         get() {
             val key = p().getString("audi_hcp3_trial", null)
@@ -490,6 +497,11 @@ object SettingsStore {
         get() = p().getBoolean("carwith_instrument_map", true)
         set(value) = p().edit().putBoolean("carwith_instrument_map", value).apply()
 
+    internal var instrumentMusicMode: InstrumentMusicMode
+        get() = InstrumentMusicMode.entries.firstOrNull { it.name == p().getString("instrument_music_mode", null) }
+            ?: InstrumentMusicMode.Standard
+        set(value) = p().edit().putString("instrument_music_mode", value.name).apply()
+
     // Retain the preference key from the original Car+ switch across upgrades.
     var projectionForceFill: Boolean
         get() = p().getBoolean("carplus_force_fill", false)
@@ -509,9 +521,6 @@ object SettingsStore {
         p().getBoolean(io.github.hypercar.session.CarLifeSourcePolicy.xiaomiCallKey(profile), true)
     internal fun setXiaomiCallAudio(profile: String, enabled: Boolean) =
         p().edit().putBoolean(io.github.hypercar.session.CarLifeSourcePolicy.xiaomiCallKey(profile), enabled).apply()
-
-    internal fun callMuteCompat(key: String) = p().getBoolean(key, false)
-    internal fun setCallMuteCompat(key: String, enabled: Boolean) = p().edit().putBoolean(key, enabled).apply()
 
     var systemCarLifeCallAudio: Boolean
         get() = p().getBoolean("system_carlife_call_audio", false)

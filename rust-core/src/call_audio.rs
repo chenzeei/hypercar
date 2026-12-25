@@ -384,8 +384,10 @@ pub(crate) async fn run(session: &Session, phone_rate: u32, mut local: UnixStrea
         }
         let row = selected?;
         let (data, sync) = accept(format, id, row)?;
-        let eligible = crate::call_mute::eligible(true, confirmed, sync, row.get("controlPort").is_some());
-        break (id, data, sync, mute_compat && eligible, !mute_compat && eligible);
+        let missing_port_eligible = crate::call_mute::eligible(true, confirmed, sync, row.get("controlPort").is_some());
+        // Auto-fallback covers both omitted controlPort and silent controlPort (zero RTCP packets ever received).
+        let compat_enabled = mute_compat && (missing_port_eligible || (confirmed && sync.is_some()));
+        break (id, data, sync, compat_enabled, !mute_compat && missing_port_eligible);
     };
     drop(candidates);
     let PreparedFormat { format, eld } = selected;
@@ -591,6 +593,9 @@ pub(crate) async fn run(session: &Session, phone_rate: u32, mut local: UnixStrea
                             continue;
                         }
                     };
+                    if call_reception_report(&report[..size]).is_some() {
+                        if let Some(state) = &compat { state.lock().disable_for_rtcp(); }
+                    }
                     let Some(deadline) = speaker_receipt.lock().confirmed(&report[..size], receipt_clock()) else { continue; };
                     if !receipt_logged {
                         crate::emit_log(&format!("CALL-AUDIO: car confirmed telephony downlink RTP token={token} offer={offer} stream={id}"));
@@ -620,7 +625,9 @@ pub(crate) async fn run(session: &Session, phone_rate: u32, mut local: UnixStrea
                     // Deliver the authenticated microphone frame before the expiring lease.
                     if let Some(until) = compat.as_ref().and_then(|state| state.lock().microphone(receipt_clock())) {
                         frame.extend_from_slice(&OUTPUT_RECEIPT_FRAME.to_be_bytes());
-                        frame.extend_from_slice(&(until.as_millis() as u64).to_be_bytes());
+                        // Tag only compatibility leases. Older shells see an expired
+                        // signed deadline and safely keep the handset audible.
+                        frame.extend_from_slice(&(COMPAT_RECEIPT | until.as_millis() as u64).to_be_bytes());
                     }
                     frame
                 }
@@ -684,6 +691,7 @@ const MAX_SPEAKER_REPORT_GAP: Duration = Duration::from_millis(400);
 const SPEAKER_REPORT_QUALIFY: Duration = Duration::from_millis(1300);
 const SENDER_REPORT_LIFETIME: Duration = Duration::from_secs(8);
 pub(crate) const OUTPUT_RECEIPT_FRAME: u16 = 0x8000;
+pub(crate) const COMPAT_RECEIPT: u64 = 1 << 63;
 pub(crate) const STARTED_FRAME: u16 = 0x8001;
 
 fn next_call_sender_report_time() -> u64 {

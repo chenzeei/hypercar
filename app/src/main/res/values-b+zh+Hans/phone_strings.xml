@@ -186,6 +186,13 @@
     <string name="phone_exported_to">"已导出 "</string>
     <string name="phone_no_logs_yet">"暂无日志"</string>
     <string name="phone_empty_log_hint">"连接一次车机后，这里会显示完整链路轨迹"</string>
+    <string name="phone_log_search_placeholder">"搜索关键词（如 AUDIO、IAP2、ERROR）"</string>
+    <string name="phone_log_filter_all">"全部"</string>
+    <string name="phone_log_filter_error">"错误"</string>
+    <string name="phone_log_filter_warn">"警告"</string>
+    <string name="phone_log_no_matches">"没有匹配的日志"</string>
+    <string name="phone_log_line_copied">"已复制该条日志"</string>
+    <string name="phone_log_scroll_top">"回到最新日志"</string>
     <string name="phone_current_projection_target">"当前投屏目标"</string>
     <string name="phone_disconnect_to_change_target">"结束当前会话后可切换投屏目标。"</string>
     <string name="phone_use">"使用 %1$s"</string>
@@ -442,9 +449,6 @@
     <string name="phone_carlife_calls_experimental">"CarLife+ 车机通话（实验）"</string>
     <string name="phone_carplus_calls">"Car+ 车机通话"</string>
     <string name="phone_xiaomi_calls">小米 CarWith 车机通话</string>
-    <string name="phone_call_missing_control">若两端同时出声，请断开后在「画面与声音」开启「通话静音兼容模式」。</string>
-    <string name="phone_call_mute_compat">"通话静音兼容模式"</string>
-    <string name="phone_call_mute_compat_hint">"仅在手机和车机同时出声时开启。车机未提供控制端口且通话收发、进度正常时，暂时静音手机。无法确认车机实际出声，如听不到请关闭。仅对当前档案和画面来源生效，下次连接生效。"</string>
     <string name="phone_carplus_calls_hint">"仅控制当前车机档案的蜂窝通话桥接，不影响语音助手和地图。需启动并授权 Shizuku，下次连接生效。"</string>
     <string name="phone_carlife_calls_hint">"使用车机扬声器和麦克风进行蜂窝通话。需启动并授权 Shizuku，下次连接生效。"</string>
     <string name="phone_open_vehicle_connectivity">"打开手机车联"</string>
@@ -538,4 +542,9 @@
     <string name="phone_car_ui">车机界面</string>
     <string name="phone_car_ui_summary">默认应用、音乐卡、自定义投屏应用和语音助手</string>
     <string name="phone_default_apps">默认应用</string>
+    <string name="phone_instrument_music">仪表音乐</string>
+    <string name="phone_instrument_music_hint">需车机订阅歌曲信息。歌词模式显示当前歌词和歌名，混合模式显示歌名和当前歌词。中控可能同步变化，无歌词时恢复歌名和歌手。断开后可修改。</string>
+    <string name="phone_instrument_standard">标准</string>
+    <string name="phone_instrument_lyrics">歌词</string>
+    <string name="phone_instrument_mixed">混合</string>
 </resources>

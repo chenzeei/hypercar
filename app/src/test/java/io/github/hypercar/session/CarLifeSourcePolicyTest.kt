@@ -7,6 +7,15 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CarLifeSourcePolicyTest {
+    @Test fun roundedHudTripRequiresActualId85AndSystemCarLife() {
+        assertTrue(CarLifeSourcePolicy.roundedHudTrip("system_carlife", HeadUnitProfiles.BMW_ID85))
+        for (profile in listOf(HeadUnitProfiles.MOTORCYCLE, HeadUnitProfiles.BMW_ID6, HeadUnitProfiles.BMW_ID9))
+            assertFalse(CarLifeSourcePolicy.roundedHudTrip("system_carlife", profile))
+        for (source in listOf("carwith", "car_ui"))
+            assertFalse(CarLifeSourcePolicy.roundedHudTrip(source, HeadUnitProfiles.BMW_ID85))
+    }
+
+
     @Test fun xiaomiCallsDefaultOnAndAreScopedToProviderAndProfile() {
         val xiaomi = CarWithSourceProvider.Xiaomi
         val oppo = CarWithSourceProvider.Oppo
@@ -23,16 +32,6 @@ class CarLifeSourcePolicyTest {
         assertTrue(calls("generic", xiaomi, "system_carlife"))
         assertFalse(calls("generic", xiaomi, "car_ui"))
         assertTrue(CarLifeSourcePolicy.allowsCallAudio("carwith", false, true, xiaomi, carPlusCalls = false))
-    }
-
-    @Test fun missingControlHintIsOncePerLiveEngineAndNeverEnablesMute() {
-        val hint = CallMuteHint()
-        assertFalse(hint.take(true, false) { false })
-        assertFalse(hint.take(false, false) { true })
-        assertFalse(hint.take(true, true) { true })
-        assertTrue(hint.take(true, false) { true })
-        assertFalse(hint.take(true, false) { true })
-        assertTrue(CallMuteHint().take(true, false) { true })
     }
 
     @Test fun onlyGatewayTrackSkipsBypassThePhonePlayer() {
@@ -61,16 +60,6 @@ class CarLifeSourcePolicyTest {
             CarWithSourceProvider.Oppo, prefs[CarLifeSourcePolicy.carPlusCallKey(profile)] ?: true)
         assertFalse(enabled("bmw_id85"))
         assertTrue(enabled("bmw_id9"))
-    }
-
-    @Test fun callMuteKeyIsScopedToProfileAndActualSource() {
-        fun key(profile: String, source: String, provider: CarWithSourceProvider? = null) =
-            CarLifeSourcePolicy.callMuteKey(profile, source, provider)
-        val oppo = key("bmw_id85", "carwith", CarWithSourceProvider.Oppo)
-        assertNotEquals(oppo, key("bmw_id9", "carwith", CarWithSourceProvider.Oppo))
-        assertNotEquals(oppo, key("bmw_id85", "carwith", CarWithSourceProvider.Xiaomi))
-        assertNotEquals(oppo, key("bmw_id85", "system_carlife"))
-        assertEquals(key("bmw_id85", "car_ui"), key("bmw_id85", "car_ui", CarWithSourceProvider.Oppo))
     }
 
     @Test fun receiverThemeOnlyTargetsXiaomiAndTheSystemCarLifeEngine() {

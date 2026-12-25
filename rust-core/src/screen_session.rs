@@ -135,6 +135,7 @@ impl ScreenSession {
         let mut sender=ScreenSender::new(write,cipher,w,h,self.keep_stats);
         if self.params.ccnc_session(self.software_receiver, self.shared.is_some()) {
             sender.delay_ccnc_first_keep_alive();
+            sender.enable_ccnc_retained_lifecycle();
         }
         // #367: CarPlayBox firmware (CarLifeProxy 0x5bd6c) only posts
         // EVENT_ARIPLAY_SWITCH_DISPLAY (enabling touch & forceKeyFrame) when the
@@ -142,6 +143,7 @@ impl ScreenSession {
         sender.set_receiver_size(self.display);
         sender.set_hevc_allowed(self.hevc_allowed);
         sender.attach_diagnostics(self.params.pipeline.clone(),conn_id as u64);
+        sender.carwith_startup = self.control.carwith_startup().map(|trace| (trace, conn_id as u64));
         sender.live_start = self.startup_claim.is_some();
         if self.params.carwith_stretch { sender.set_display_target(self.display.0,self.display.1); }
         sender.set_ownership(self.owned.clone());

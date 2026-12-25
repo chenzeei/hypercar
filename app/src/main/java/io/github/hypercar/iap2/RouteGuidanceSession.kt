@@ -35,10 +35,13 @@ internal class HudReplayHistory {
 internal class RouteGuidanceSession(
     private val history: HudReplayHistory = HudReplayHistory(),
     private val receiverTripCache: ReceiverTripCache? = null,
+    private val includeJunctionGeometry: Boolean = false,
     private val log: (String) -> Unit,
 ) {
     private class Subscription(val source: Boolean, val support: Boolean) {
         @Volatile var active = true
+        // A late write for the previous subscription must not satisfy a new start.
+        var needsInitialStatus = true
         var lanePending: LanePublication? = null
         var laneWritten: LanePublication? = null
         @Volatile var maneuverWritten: WrittenManeuver? = null
@@ -331,7 +334,7 @@ internal class RouteGuidanceSession(
         val current = hudCue(cue).takeIf { enabled }
         // Box 0x6317c..0x6323c stores the subscription without inventing an initial
         // navigation state. Still clear a route once when a previously published source ends.
-        if (current == null && publishedComponents.isEmpty() &&
+        if (current == null && publishedComponents.isEmpty() && subscribers.values.none { it.needsInitialStatus } &&
             (receiverTripCache == null || subscribers.keys.none { publishedTrip.components.getValue(it).active })) return emptyList()
         // When scope/source disappears send one no-route update to clear the old arrow.
         // Signal ticks and expiry must not consume the normal turn/status update budget.
@@ -399,7 +402,8 @@ internal class RouteGuidanceSession(
             val laneGroups = proposedLanes.takeIf { lanePublication != null }
             val trip = sampledTrip.forComponent(component)
             val cache = publishedTrip.components.getValue(component)
-            if (current == null && component !in publishedComponents && (receiverTripCache == null || !cache.active)) continue
+            if (current == null && component !in publishedComponents && !subscription.needsInitialStatus &&
+                (receiverTripCache == null || !cache.active)) continue
             val replay = pendingReplay[component].orEmpty()
             val replayPrimary = (0x5202 to 0) in replay
             val replayPreview = (0x5202 to 1) in replay
@@ -543,6 +547,7 @@ internal class RouteGuidanceSession(
                     textField(2, description ?: maneuver.instruction, limits?.instruction ?: 513, allowEmpty = true) ?: byteArrayOf(),
                     Iap2Csm.u8(3, current!!.maneuver!!),
                     textField(4, current.nextRoad, limits?.nextRoad ?: 513) ?: byteArrayOf(),
+                    maneuverGeometryFields(current.maneuver!!),
                     ), referencesLanes = laneGroups != null, supplemental = replayPrimary,
                     checksPreview = signalOnly && acceptsPreview(component),
                     laneCurrent = { laneReferencesCurrent() && (!signalOnly || subscription.maneuverWritten === written) },
@@ -561,7 +566,7 @@ internal class RouteGuidanceSession(
                     Iap2Csm.u16(0, component), Iap2Csm.u16(1, 1),
                     textField(2, preview.instruction, limits?.instruction ?: 513, allowEmpty = true),
                     Iap2Csm.u8(3, preview.maneuver),
-                ) + distanceFields(5, preview.distanceFromPreviousMeters)
+                ) + distanceFields(5, preview.distanceFromPreviousMeters) + listOf(maneuverGeometryFields(preview.maneuver))
                 add(0x5202, concat(*previewFields.toTypedArray()), referencesLanes = false, supplemental = replayPreview,
                     checksPreview = true, maneuverIndex = 1, onWritten = {
                         if (subscription.active) subscription.previewWritten = previewPublication
@@ -610,6 +615,11 @@ internal class RouteGuidanceSession(
                 supplemental = replayStatus, laneCurrent = laneReferencesCurrent,
                 checksPreview = acceptsPreview(component),
                 retainHudFieldsOnRetirement = retainTrip) {
+                // A committed initial status satisfies the receiver subscription watchdog.
+                // It must not consume the normal update budget: the first real cue after a
+                // subscription still needs an immediate, unpaced publication.
+                subscription.needsInitialStatus = false
+                if (current == null && subscription.active) nextUpdate = 0
                 // Once byte one won the write gate, a subscription replacement cannot
                 // undo the receiver's component cache update.
                 if (publishedTrip.components[component] !== cache) return@add true
@@ -703,6 +713,32 @@ internal class RouteGuidanceSession(
         12 -> listOf(90, 180)
         16 -> listOf(0, -90, -180)
         else -> null
+    }
+
+    private fun maneuverGeometryFields(maneuver: Int): ByteArray {
+        if (!includeJunctionGeometry) return byteArrayOf()
+        val roundabout = maneuver == 6 || maneuver == 7 || maneuver == 17 || maneuver == 18 || maneuver in 28..46
+        val exitAngle = when (maneuver) {
+            1 -> -90
+            2 -> 90
+            3, 5 -> 0
+            4 -> -180
+            13, 49 -> -45
+            14, 50 -> 45
+            47 -> -135
+            48 -> 135
+            else -> null
+        }
+        val fields = mutableListOf(
+            Iap2Csm.u8(8, 0), // DrivingSide: 0 = right-hand traffic
+            Iap2Csm.u8(9, if (roundabout) 1 else 0), // JunctionType: 0 = single intersection, 1 = roundabout
+        )
+        if (!roundabout && exitAngle != null) {
+            if (exitAngle != 0) fields += Iap2Csm.s16(10, 0)
+            fields += Iap2Csm.s16(10, exitAngle)
+            fields += Iap2Csm.s16(11, exitAngle)
+        }
+        return concat(*fields.toTypedArray())
     }
 
     private fun textField(id: Int, text: String, limit: Int, allowEmpty: Boolean = false): ByteArray? {

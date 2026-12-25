@@ -859,7 +859,11 @@ class RouteGuidanceSessionTest {
         val s = RouteGuidanceSession {}
         assertTrue(s.updates(0, true, cue).isEmpty())
         s.handle(start(42))
-        assertTrue(s.updates(1, false, cue).isEmpty())
+        // A fresh subscription answers the receiver watchdog with an idle state=0 status
+        // even while the guidance scope is disabled.
+        val idle = s.updates(1, false, cue).single()
+        assertEquals(0x5201, idle.messageId)
+        assertArrayEquals(byteArrayOf(0), fields(idle)[1])
         assertTrue(s.updates(2000,false,cue).isEmpty())
     }
     @Test fun realComponentAndManeuverBeforeReference() {
@@ -1020,7 +1024,11 @@ class RouteGuidanceSessionTest {
 
     @Test fun subscriptionWithoutSourceWaitsWithoutInventingInitialGuidance() {
         val s = RouteGuidanceSession {}; s.handle(start(42))
-        assertTrue(s.updates(0, true, null).isEmpty())
+        // The subscription itself gets one idle 0x5201 so receivers with a post-subscribe
+        // watchdog (ccNC 650ms) see a component response before any source exists.
+        val idle = s.updates(0, true, null).single()
+        assertEquals(0x5201, idle.messageId)
+        assertArrayEquals(byteArrayOf(0), fields(idle)[1])
         assertTrue(s.updates(1000, false, null).isEmpty())
         assertTrue(s.updates(2000, false, cue).isEmpty())
         val active = s.updates(2001, true, cue)
@@ -1034,14 +1042,36 @@ class RouteGuidanceSessionTest {
     @Test fun newComponentDoesNotInheritAnotherComponentsPendingClearOrClearedState() {
         val s = RouteGuidanceSession {}; s.handle(start(42)); s.updates(0, true, cue)
         s.handle(start(43))
+        // The clear for 42 and the fresh-subscription idle status for 43 travel together.
         val clear = s.updates(1000, true, null)
-        assertEquals(1, clear.size)
-        assertArrayEquals(byteArrayOf(0,42), fields(clear.single())[0])
+        assertEquals(2, clear.size)
+        assertArrayEquals(byteArrayOf(0,42), fields(clear[0])[0])
+        assertArrayEquals(byteArrayOf(0,43), fields(clear[1])[0])
+        assertTrue(clear.all { fields(it)[1]!!.contentEquals(byteArrayOf(0)) })
         s.handle(start(44))
-        assertTrue(s.updates(2000, true, null).isEmpty())
+        val fresh44 = s.updates(2000, true, null).single()
+        assertArrayEquals(byteArrayOf(0,44), fields(fresh44)[0])
         s.handle(Iap2Csm.Frame(0x5203,Iap2Csm.u16(0,42)))
         s.handle(start(42))
-        assertTrue(s.updates(3000, true, null).isEmpty())
+        val resubscribed = s.updates(3000, true, null).single()
+        assertArrayEquals(byteArrayOf(0,42), fields(resubscribed)[0])
         assertEquals(6, s.updates(4000, true, cue).size)
+    }
+
+    @Test fun maneuverUpdateIncludesDrivingSideJunctionTypeAndSignedExitAngle() {
+        val s = RouteGuidanceSession(includeJunctionGeometry = true) {}
+        s.handle(start(42))
+        val left = s.updates(0, true, cue.copy(instruction = "左转", maneuver = 1)).first { it.messageId == 0x5202 }
+        val leftFields = fields(left)
+        assertArrayEquals(byteArrayOf(0), leftFields[8]) // DrivingSide = right-hand
+        assertArrayEquals(byteArrayOf(0), leftFields[9]) // JunctionType = single intersection
+        assertArrayEquals(byteArrayOf(0xff.toByte(), 0xa6.toByte()), leftFields[11]) // -90 deg
+        val right = s.updates(1000, true, cue.copy(instruction = "右转", maneuver = 2)).first { it.messageId == 0x5202 }
+        assertArrayEquals(byteArrayOf(0, 90), fields(right)[11]) // +90 deg
+        val uturn = s.updates(2000, true, cue.copy(instruction = "掉头", maneuver = 4)).first { it.messageId == 0x5202 }
+        assertArrayEquals(byteArrayOf(0xff.toByte(), 0x4c.toByte()), fields(uturn)[11]) // -180 deg
+        val roundabout = s.updates(3000, true, cue.copy(instruction = "进入环岛", maneuver = 6)).first { it.messageId == 0x5202 }
+        assertArrayEquals(byteArrayOf(1), fields(roundabout)[9]) // JunctionType = roundabout
+        assertNull(fields(roundabout)[11])
     }
 }
