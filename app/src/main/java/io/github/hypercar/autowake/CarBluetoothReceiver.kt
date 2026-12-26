@@ -61,7 +61,11 @@ class CarBluetoothReceiver : BroadcastReceiver() {
         }
         val observedAt = SystemClock.elapsedRealtime()
         HyperCarRepo.recordLiveCarAcl(address, connected, observedAt)
-        if (!shouldForward) return
+        if (!shouldForward) {
+            // 诊断：以前这里静默返回，日志里看不出「车机来过但被忽略」。
+            Log.i(TAG, "收到车机 ACL ${if (connected) "连上" else "断开"}（$address）但不转交：自动连接=${SettingsStore.autoConnect} 暂停中=${SettingsStore.standbyPaused}")
+            return
+        }
         val forwardAcl = connected || HyperCarRepo.onCarAclDisconnected(address, BtProfiles.isSelfDrop(address), observedAt)
         val name = runCatching { device.name }.getOrNull()
         if (!isTargetCar(device, address, name)) {
@@ -105,29 +109,4 @@ class CarBluetoothReceiver : BroadcastReceiver() {
             SettingsStore.targetCarMac, address, name,
             knownCar = SettingsStore.isCarPaired(address),
             deviceClass = runCatching { device.bluetoothClass?.deviceClass }.getOrNull(),
-            hasIap2 = runCatching {
-                device.bondState == BluetoothDevice.BOND_BONDED &&
-                    device.uuids?.any { it.uuid == io.github.hypercar.iap2.Iap2Bluetooth.ACCESSORY_IAP2_UUID } == true
-            }.getOrDefault(false),
-        )
-
-    @Suppress("DEPRECATION")
-    private fun deviceOf(intent: Intent): BluetoothDevice? =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
-        } else {
-            intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
-        }
-
-    private companion object {
-        const val TAG = "CarBluetoothReceiver"
-        const val PLACEHOLDER_MAC = "02:00:00:00:00:00"
-
-        /** 「自己断开导致的 ACL 断开」日志节流（出站循环每 3s 一轮，别一行一行刷）。 */
-        const val SELF_DROP_LOG_THROTTLE_MILLIS = 30_000L
-
-        /** 日志节流时间戳。放 companion：清单接收器每次广播都是新实例，实例字段记不住。 */
-        @Volatile
-        var lastSelfDropLogAt = 0L
-    }
-}
+            hasIap2 = runCatchin
