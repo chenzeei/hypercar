@@ -136,6 +136,7 @@ class MainActivity : ComponentActivity() {
     // dialog or a multi-window focus change can pause an activity that is still visible.
     override fun onStart() {
         super.onStart()
+        connectOnResume = true
         if (++startedCount == 1) HyperCarRepo.onPhoneUiVisibility(true)
     }
 
@@ -233,12 +234,7 @@ class MainActivity : ComponentActivity() {
 
     private var connectOnResume = false
 
-    override fun onStart() {
-        super.onStart()
-        connectOnResume = true
-    }
-
-    /** 每次进入前台自动等同于点一次「启动连接」。由上面唯一的 onResume 调用。 */
+    /** 每次进入前台自动等同于点一次「启动连接」。由唯一的 onResume 调用；标记在唯一的 onStart 里置位。 */
     private fun connectIfNeededOnResume() {
         if (!connectOnResume) return
         connectOnResume = false
