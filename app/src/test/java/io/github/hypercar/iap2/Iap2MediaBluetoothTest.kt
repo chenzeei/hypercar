@@ -14,6 +14,48 @@ import java.security.Signature
 import java.security.spec.ECGenParameterSpec
 
 class Iap2MediaBluetoothTest {
+    @Test fun negotiationDistinguishesEarlyDisconnectLocalStopAndActualTimeout() {
+        fun failure(alive: Boolean, stopped: Boolean = false): java.io.IOException {
+            val transport = Channel()
+            val channel = object : Iap2LinkChannel by transport {
+                override fun awaitReadyGeneration(timeoutMillis: Long): Long? {
+                    transport.open = alive
+                    return null
+                }
+                override val localStopRequested get() = stopped
+                override val closeReason get() = "Broken pipe"
+            }
+            val sender = Iap2SenderSession(channel, {}, profile = HeadUnitProfiles.HONDA_HFT1,
+                nanoTime = { transport.time }, verifyAccessory = ::fixtureProof)
+            return assertThrows(java.io.IOException::class.java) { sender.run(10_000) }
+        }
+        assertTrue(failure(false).message.orEmpty().contains("Broken pipe"))
+        assertTrue(failure(false, stopped = true) is java.io.InterruptedIOException)
+        assertEquals("iAP2 链路协商超时", failure(true).message)
+    }
+
+    @Test fun linkRestartAtDeadlineReportsTheActualTransportOutcome() {
+        fun failure(alive: Boolean, stopped: Boolean = false): java.io.IOException {
+            val transport = Channel()
+            val channel = object : Iap2LinkChannel by transport {
+                override val localStopRequested get() = stopped && transport.linkGeneration > 0L
+                override val closeReason get() = "EOF"
+                override fun recvControl(timeoutMillis: Long): ByteArray? {
+                    transport.time += 10_000_000_000L
+                    transport.linkGeneration++
+                    transport.open = alive
+                    return null
+                }
+            }
+            val sender = Iap2SenderSession(channel, {}, profile = HeadUnitProfiles.HONDA_HFT1,
+                nanoTime = { transport.time }, verifyAccessory = ::fixtureProof)
+            return assertThrows(java.io.IOException::class.java) { sender.run(10_000) }
+        }
+        assertTrue(failure(false).message.orEmpty().contains("EOF"))
+        assertTrue(failure(false, stopped = true) is java.io.InterruptedIOException)
+        assertEquals("iAP2 链路重协商超时", failure(true).message)
+    }
+
     @Test fun bluetoothSeekIsRevokedAsSoonAsTheLinkGenerationChangesBeforeTheWorkerResets() {
         val channel = Channel(subscribeEarly = true)
         val requests = mutableListOf<() -> Boolean>()
@@ -697,6 +739,61 @@ class Iap2MediaBluetoothTest {
                 Iap2SenderSession(probe, {}, profile = profile, nanoTime = { probe.time }).run(10_000)
             }
             assertEquals(listOf(0x1d00), probe.sent)
+        }
+    }
+
+    @Test fun pairedBmwV1IgnoresOobDeclarationsStartedBeforeIdentificationEvenIfStillQueued() {
+        val accessory = CronyAccessory()
+        val early = Iap2Csm.encode(0x1d01, Iap2Csm.param(6, byteArrayOf(0x57, 3, 0, 0xb1.toByte(), 0, 0xb3.toByte())) +
+            Iap2Csm.param(7, byteArrayOf(0x57, 2, 0, 0xb0.toByte(), 0, 0xb2.toByte(), 0, 0xb4.toByte())))
+        val info = Iap2Csm.encode(0xb1, Iap2Csm.u16(0, 1) + Iap2Csm.u32(1, 1))
+        val current = Iap2Csm.encode(0x1d01, Iap2Csm.u16(6, 0x5703) + Iap2Csm.u16(7, 0x5702))
+        for (profile in listOf(HeadUnitProfiles.BMW_ID6, HeadUnitProfiles.BMW_ID85, HeadUnitProfiles.BMW_ID9)) {
+            for (alreadyRead in listOf(true, false)) {
+                val prefix = early.copyOf(3)
+                val channel = Channel(controlVersion = 1, signChallenge = accessory::sign,
+                    afterChallenge = if (alreadyRead) prefix else byteArrayOf(),
+                    identificationExchange = early.copyOfRange(prefix.size, early.size) + info + current + info)
+                channel.onControlSent = { if (it == 0xaa05 && !alreadyRead) channel.queue += prefix }
+                val lines = mutableListOf<String>()
+                val session = Iap2SenderSession(channel, lines::add, profile = profile, pairedReceiver = true,
+                    bondedBmwInbound = true, nanoTime = { channel.time }, verifyHardwareCertificate = { accessory.keys.public })
+                assertEquals(profile.id, "fixture-ap", session.run(10_000).ssid)
+                val events = lines.filter { "iap2 OOB transport=bt" in it }
+                assertFalse(events.any { "capability=full" in it })
+                val reports = events.filter { "rx=0x00b1" in it }
+                assertEquals(profile.id, 2, reports.size)
+                assertTrue("capability=unknown" in reports.first())
+                assertTrue("capability=none" in reports.last())
+                assertEquals(listOf(0xaa00, 0xaa02, 0xaa05, 0x1d00), channel.sent.take(4))
+                assertFalse(channel.sent.any { Iap2MessageIds.isOob(it) })
+            }
+        }
+    }
+
+    @Test fun audiV1KeepsInitialAndRestartAuthOrderWithoutAdoptingQueuedOobFlags() {
+        val stale = Iap2Csm.encode(0x1d01, Iap2Csm.u16(6, 0x5703) +
+            Iap2Csm.param(7, byteArrayOf(0x57, 2, 0, 0xb0.toByte())))
+        val current = Iap2Csm.encode(0x1d01, Iap2Csm.u16(6, 0x5703) + Iap2Csm.u16(7, 0x5702))
+        val info = Iap2Csm.encode(0xb1, Iap2Csm.u16(0, 1) + Iap2Csm.u32(1, 1))
+        for (restart in listOf(false, true)) {
+            val channel = Channel(controlVersion = 1, identificationExchange =
+                stale.copyOfRange(1, stale.size) + info + current + info)
+            if (restart) {
+                channel.linkGeneration = 1L
+                channel.onControlSent = { if (it == 0xaa05) channel.queue += stale.copyOf(1) }
+            } else channel.queue += stale.copyOf(1)
+            val lines = mutableListOf<String>()
+            val session = Iap2SenderSession(channel, lines::add, profile = HeadUnitProfiles.AUDI_MIB3,
+                pairedReceiver = restart, nanoTime = { channel.time }, verifyAccessory = ::fixtureProof)
+            assertEquals("fixture-ap", session.run(10_000).ssid)
+            val reports = lines.filter { "iap2 OOB transport=bt rx=0x00b1" in it }
+            assertEquals(2, reports.size)
+            assertTrue("capability=unknown" in reports.first() && "capability=none" in reports.last())
+            val auth = listOf(0xaa00, 0xaa02, 0xaa05)
+            val expected = if (restart) auth + 0x1d00 else listOf(0x1d00) + auth
+            assertEquals(expected, channel.sent.filter { it in expected })
+            assertFalse(channel.sent.any { Iap2MessageIds.isOob(it) })
         }
     }
 

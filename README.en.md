@@ -8,7 +8,7 @@ HyperCar brings maps, music, and apps from an Android phone to a [wireless CarPl
 
 ![HyperCar home screen with the app dock on the left, map in the center and music controls on the right](docs/images/carui-home-redacted.png)
 
-HyperCar home screen (v0.1.0.699) · Map replaced for privacy · [More screenshots](#interface-examples)
+HyperCar home screen · Map replaced for privacy · [More screenshots](#interface-examples) · [Theme authoring guide (Chinese)](themes/README.md)
 
 [Choose a source](#phone-requirements-and-projection-sources) · [Head unit profiles](#head-unit-profiles) · [Display and sound](#display-and-sound) · [Cluster maps and HUD](#cluster-maps-and-hud) · [Calls and voice](#calls-and-voice)
 
@@ -22,6 +22,7 @@ HyperCar home screen (v0.1.0.699) · Map replaced for privacy · [More screensho
 
 ## Features
 
+- **Theme store** (v0.1.0.730 and later) lets you browse landscape and portrait themes under Settings → Car UI on your phone. Preview day and night colors and share themes by QR code, link, or file. Select a downloaded theme to apply it on the next connection.
 - The **HyperCar interface** has an interactive map, music card, and Dock. When the two cards are side by side, drag the divider to resize them or double-tap it to restore the default layout. The phone app and the projected interface both use Liquid Glass. Choose light, dark, or the system theme on the phone. The projected interface has its own colors and wallpaper and can follow the vehicle’s day/night mode.
 - **[Browser projection](#browser-projection)** lets you use the map, listen to audio, and control the interface from a browser on your local network. Connect with the eight-digit PIN on your phone.
 - **Yadea instrument cluster projection** supports hotspot scanning, Wi-Fi Direct, and manual IP entry. Use the navigation preview on your phone to control the map. [Yadea setup](#yadea-instrument-cluster-projection)
@@ -55,7 +56,8 @@ Choose a profile and target device under **Settings → My head unit**. The 19 b
 | **Cadillac (generic)** | 2024 CT4 (GM / Cinemo) | Keeps Bluetooth calling and media connected. The phone initiates iAP2. Start the connection in HyperCar before adding a device on the head unit. |
 | **Lantonda T113** | **First choice for aftermarket Linux head units**, including NFCK | Pair in Android Bluetooth settings first, then select the target device in HyperCar. Supports ColorOS Car+. |
 | **Generic (0.27)** | Receivers without a dedicated profile | Uses mDNS first and tries port 7000 if discovery finds no endpoint. |
-| **Wireless CarPlay Box** | Wireless adapters | Select this profile under General and pair with the adapter over Bluetooth. Uses H.264 and real-time audio. Compatibility varies by adapter and firmware. |
+| **Wireless CarPlay Box** | Luxianxing SmartBox (Angle), masnuo CarPlayBox, Magic-Car-Link-1.00 (JYBOX-60) | Select this profile under General and pair with the adapter over Bluetooth. Uses H.264 and real-time audio. Compatibility varies by adapter and firmware. |
+| **ZhiduoJing AIBox** | Fourth-generation wireless adapter | Select separately under General. Opens the video connection early and waits for screen ownership before sending video. Vehicle validation is pending. |
 | **Generic motorcycle** | AlienRider M2PRO | **Tested and working.** Uses H.264 and keeps audio off the head unit. CarWith prefers native Bluetooth headset output and can fall back to local playback through the headset. |
 | **WinPlay** | WinPlay and DiPlay | Negotiates video, touch, and secondary screens from the receiver's capabilities. |
 
@@ -155,11 +157,13 @@ Test Wi-Fi Direct, phone preview touch, vehicle Bluetooth audio, and projection 
 
 | What you want to see | Requirements and setup |
 |---|---|
-| **Amap on the cluster** | The receiver must offer a CarPlay map display. The map fills the declared viewing area. Turn prompts and ETA stay in the safe area. Select Amap when using the HyperCar interface. |
+| **Cluster map with the HyperCar interface** | The receiver must offer a CarPlay map display. Start Shizuku, authorize HyperCar and select Amap, Amap Auto or Baidu Maps. Turn prompts and ETA stay in the safe area. |
 | **Cluster maps from CarWith, Car+, or system CarLife+** | Disconnect, start Shizuku, and authorize HyperCar. Enable **Instrument cluster map** under **Settings → Display and sound → Projection source**, then reconnect. The switch defaults to on for CarWith and Car+ and off for system CarLife+. System CarLife+ needs a separate Amap window. |
 | **Turn instructions on the HUD or cluster** | The head unit must subscribe to navigation data. The source must supply the current maneuver, remaining trip distance, and ETA. Turn guidance and the full map can work independently. |
 
-If HyperCar cannot verify the Amap window, it skips capture to avoid using the phone’s main display. BMW ID8.5 owners have reported both cluster maps and HUD directions in the vehicle. DiPlay has been tested with a secondary display and turn data subscriptions. Car+ updates at intersections and system CarLife+ display support still need testing on individual phones. [Navigation and cluster details](docs/NAVIGATION.md)
+**Baidu Maps support is experimental.** Xiaomi CarWith can supply the cluster map from a dedicated Baidu Maps window. Only the HyperCar interface uses Baidu notifications for HUD directions. Allow driving notifications in Baidu Maps and grant HyperCar notification access. HyperCar can supplement a turn notification with trip details from the matching projected map window. The cluster map works independently when the turn or trip details are missing. Vehicle testing is still pending.
+
+If HyperCar cannot verify the map window, it skips capture to avoid using the phone’s main display. BMW ID8.5 owners have reported both cluster maps and HUD directions in the vehicle. DiPlay has been tested with a secondary display and turn data subscriptions. Car+ updates at intersections and system CarLife+ display support still need testing on individual phones. [Navigation and cluster details](docs/NAVIGATION.md)
 
 ### Calls and voice
 

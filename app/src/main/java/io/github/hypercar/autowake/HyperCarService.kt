@@ -10,6 +10,7 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
 import io.github.hypercar.session.AsyncLogcat as Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
@@ -33,6 +34,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -49,7 +51,7 @@ class HyperCarService : Service() {
     private var identityOnly = false
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val projectionAllowed = MutableStateFlow(false)
-    @Volatile private var keeperGeneration: Any? = null
+    @Volatile private var keeperGeneration: ProjectionHeartbeat.Session? = null
     private var foregroundTypes = 0
     private var projectionWatcher: Job? = null
     private var discoveryNotificationWatcher: Job? = null
@@ -60,19 +62,52 @@ class HyperCarService : Service() {
             var keeper: Job? = null
             combine(projectionAllowed, HyperCarRepo.projectionOwner) { allowed, owner -> owner.takeIf { allowed } }
                 .distinctUntilChanged().collect { owner ->
-                val generation = owner?.let { Any() }
+                val generation = owner?.let {
+                    ProjectionHeartbeat.Session(it, HyperCarRepo::diagnosticLogEpoch, HyperCarRepo::logDiagnostic,
+                        onObserved = { session, scheduler, at, epoch -> session.diagnostics.request(scheduler, at, epoch) })
+                }
+                val previous = keeperGeneration
                 keeperGeneration = generation
+                previous?.finish()
                 keeper?.cancel()
                 if (projectionAllowed.value && hasPlaybackForeground()) startForegroundSafe()
                 keeper = if (owner != null && generation != null) serviceScope.launch {
                     coroutineScope {
-                        launch { watchHeartbeat(owner, generation, "main") }
-                        launch(Dispatchers.Default) { watchHeartbeat(owner, generation, "worker") }
+                        launch { generation.main.watch { projectionCurrent(owner, generation) } }
+                        launch(Dispatchers.Default) { generation.worker.watch { projectionCurrent(owner, generation) } }
+                        launch(Dispatchers.IO) { collectProjectionState(generation) }
+                        launch {
+                            HyperCarRepo.phoneUiVisibility.drop(1).collect { visible ->
+                                generation.requestState(if (visible) "foreground" else "background")
+                            }
+                        }
                         ProjectionPlayback.withTrackSlot { holdProjectionPlayback(owner, generation) }
                     }
                 } else null
             }
         }
+    }
+
+    private fun ProjectionHeartbeat.Session.requestState(reason: String) =
+        diagnostics.request(reason, SystemClock.elapsedRealtime(), HyperCarRepo.diagnosticLogEpoch())
+
+    private suspend fun collectProjectionState(session: ProjectionHeartbeat.Session) {
+        session.diagnostics.collect(
+            current = { projectionCurrent(session.engine, session) && HyperCarRepo.diagnosticLogEpoch() == it },
+            read = { event ->
+                val now = SystemClock.elapsedRealtime()
+                val keeper = session.diagnostics.keeperState(event.epoch, now)
+                val pump = HyperCarRepo.projectionPumpState(session.engine, event.epoch)
+                // Ask Android for the active types, not the mask passed to startForeground().
+                val types = runCatching { foregroundServiceType }.getOrNull()
+                val playback = types?.let { it and ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK != 0 }
+                val power = io.github.hypercar.session.AudioScheduling.backgroundState(this@HyperCarService)
+                "FREEZE-STATE: engine=${session.engine} scheduler=${event.reason} elapsed_ms=${event.at} " +
+                    "sample_delay_ms=${now - event.at} fgsTypes=${types?.let { "0x${it.toString(16)}" } ?: "NA"} " +
+                    "fgsPlayback=${playback ?: "NA"} $keeper $pump $power"
+            },
+            emit = HyperCarRepo::logDiagnostic,
+        )
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -226,6 +261,7 @@ class HyperCarService : Service() {
     override fun onDestroy() {
         isRunning = false
         projectionAllowed.value = false
+        keeperGeneration?.finish()
         keeperGeneration = null
         serviceScope.cancel()
         leaveForeground()
@@ -266,13 +302,14 @@ class HyperCarService : Service() {
 
     private fun hasPlaybackForeground() = foregroundTypes and ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK != 0
 
-    private fun projectionCurrent(owner: Long, generation: Any) = keeperGeneration === generation &&
+    private fun projectionCurrent(owner: Long, generation: ProjectionHeartbeat.Session) = keeperGeneration === generation &&
         projectionAllowed.value && HyperCarRepo.projectionOwner.value == owner
 
-    private suspend fun holdProjectionPlayback(owner: Long, generation: Any) = withContext(Dispatchers.IO) {
+    private suspend fun holdProjectionPlayback(owner: Long, generation: ProjectionHeartbeat.Session) = withContext(Dispatchers.IO) {
         if (!projectionCurrent(owner, generation)) return@withContext
         val track = runCatching { ProjectionPlayback.start { projectionCurrent(owner, generation) } }.getOrElse {
             HyperCarRepo.log("KEEPER: 静音音轨启动失败 ${it.javaClass.simpleName}: ${it.message}")
+            generation.requestState("keeper_failed")
             return@withContext
         } ?: return@withContext
         try {
@@ -284,12 +321,16 @@ class HyperCarService : Service() {
                 }
             }
             if (promoted) {
+                generation.diagnostics.track = track
+                generation.requestState("keeper_started")
                 HyperCarRepo.log("KEEPER: 投屏静音音轨已开始")
                 awaitCancellation()
             } else {
+                generation.requestState("keeper_denied")
                 HyperCarRepo.log("KEEPER: 投屏静音音轨未获前台播放类型")
             }
         } finally {
+            generation.diagnostics.track = null
             ProjectionPlayback.releaseAfterForeground(
                 restoreForeground = {
                     withContext(NonCancellable + Dispatchers.Main.immediate) {
@@ -302,16 +343,6 @@ class HyperCarService : Service() {
                         .onFailure { HyperCarRepo.log("KEEPER: 投屏静音音轨释放失败 ${it.javaClass.simpleName}") }
                 },
             )
-        }
-    }
-
-    private suspend fun watchHeartbeat(owner: Long, generation: Any, scheduler: String) = ProjectionHeartbeat.monitor { gap ->
-        serviceScope.launch(Dispatchers.IO) {
-            if (!projectionCurrent(owner, generation)) return@launch
-            val state = if (HyperCarRepo.logRecording)
-                io.github.hypercar.session.AudioScheduling.backgroundState(this@HyperCarService) else ""
-            if (projectionCurrent(owner, generation))
-                HyperCarRepo.log("FREEZE: engine=$owner scheduler=$scheduler elapsed_gap_ms=${gap.elapsedMs} uptime_gap_ms=${gap.uptimeMs} suspend_ms=${gap.suspendMs} $state")
         }
     }
 
@@ -328,10 +359,12 @@ class HyperCarService : Service() {
             setReferenceCounted(false)
             acquire()
         }
+        diagnosticLocks = wakeLock to wifiLock
     }
 
     private fun releaseLocks() {
         projectionAllowed.value = false
+        if (diagnosticLocks?.first === wakeLock) diagnosticLocks = null
         runCatching { wakeLock?.release() }
         wakeLock = null
         runCatching { wifiLock?.release() }
@@ -428,6 +461,14 @@ class HyperCarService : Service() {
     companion object {
         private const val TAG = "HyperCarService"
         private const val NOTIFICATION_ID = 1
+
+        // isHeld reports local ownership only. In particular it does not prove that
+        // Android applies low latency Wi-Fi while the phone is asleep.
+        @Volatile private var diagnosticLocks: Pair<PowerManager.WakeLock?, WifiManager.WifiLock?>? = null
+        internal fun sessionLockState(): String {
+            val locks = diagnosticLocks
+            return "cpu_lock_held=${locks?.first?.isHeld == true} wifi_low_latency_lock_held=${locks?.second?.isHeld == true}"
+        }
 
         /** 上车：车机 ACL 连上时（经 AutoStart.handler）拉起本服务。 */
         const val ACTION_START = "io.github.hypercar.action.AUTO_START"

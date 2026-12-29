@@ -24,6 +24,321 @@ class MediaTaskWindowTest {
     private val cardSize = PhoneProjectionSize(732, 628, 267)
     private val narrowPlayer = ProjectionRegion(109, 0, 624, 628)
 
+    @Test fun firstHandoffWaitsForStableInputAndOnlyFallsBackForUnobservableLiveWindows() = runTest {
+        val full = PhoneProjectionSize(2708, 800, 213)
+        for (scenario in listOf("ready", "absent", "missing", "timeout", "replaced", "retired")) {
+            var reads = 0
+            var fallbacks = 0
+            val observed = mutableListOf<ProjectionRegion>()
+            MediaTaskWindow.watchProjectedAppRegion(8, "player", cardSize, null,
+                stillOpen = { reads < if (scenario == "retired") 5 else 11 },
+                onChange = { observed += it; it }, previousSize = full,
+                onMissingInput = { assertEquals(9, reads); fallbacks++ }) { cmd ->
+                ExecResult(0, when {
+                    cmd.startsWith("dumpsys window") -> when {
+                        ++reads <= 4 || scenario == "absent" -> ""
+                        scenario == "replaced" && reads >= 9 -> appWindow(8, "[0,0][732,628]").replace("abcd", "beef")
+                        else -> appWindow(8, "[0,0][732,628]")
+                    }
+                    cmd.startsWith("dumpsys input") && scenario == "timeout" && reads == 9 ->
+                        return@watchProjectedAppRegion ExecResult(-1, "", "timeout")
+                    cmd.startsWith("dumpsys input") && scenario != "ready" -> ""
+                    cmd.startsWith("dumpsys input") -> "displayId=8, frame=[0,0][512,440],"
+                    else -> error(cmd)
+                }, "")
+            }
+            assertEquals(if (scenario == "missing") 1 else 0, fallbacks)
+            assertEquals(if (scenario == "ready") listOf(ProjectionRegion(0, 0, 512, 440)) else emptyList(), observed)
+        }
+    }
+
+    @Test fun splashExitDuringFirstFitKeepsConfirmedFreeformAndWaitsForRealPlayerPixels() = runTest {
+        for (windowGone in listOf(false, true)) {
+            val state = MediaCardWindowState()
+            state.notePane(true, cardSize)
+            var reads = 0
+            var modes = 0
+            val unmeasured = state.fitPlayerCard(8, "com.luna.music", cardSize, narrowPlayer, { true }) { cmd ->
+                ExecResult(0, when (cmd) {
+                    "am stack list" -> if (++reads > 1 && windowGone) lunaStack.replace("visible=true", "visible=false") else lunaStack
+                    "wm set-display-windowing-mode -d 8 5" -> { modes++; "" }
+                    "wm get-display-windowing-mode -d 8" -> "windowing mode=freeform"
+                    "dumpsys window 'com.luna.music'" -> ""
+                    else -> error("unexpected command $cmd")
+                }, "")
+            }
+            assertNull(unmeasured)
+            assertTrue(state.needsFullscreenReset)
+            assertEquals(1, modes)
+        }
+    }
+
+    @Test fun slowActivityRecreationCannotResetTheResizedPlayerOrGuessScaledInput() = runTest {
+        val state = MediaCardWindowState()
+        val full = PhoneProjectionSize(2708, 800, 213)
+        state.notePane(false, full)
+        assertTrue(state.acceptInput(full, null))
+        assertTrue(state.acceptInput(full, ProjectionRegion(0, 0, 1896, 560)))
+        state.notePane(true, cardSize)
+        state.needsFullscreenReset = true
+        var resizes = 0
+        val missing = state.fitPlayerCard(8, "com.luna.music", cardSize, null, { true }) { cmd ->
+            ExecResult(0, when {
+                cmd == "am stack list" -> lunaStack.replace("732,628", "2708,800")
+                cmd == "am task resize 31 0 0 732 628" -> { resizes++; "" }
+                cmd.startsWith("dumpsys window") -> ""
+                else -> error("should not change window mode on delayed input: $cmd")
+            }, "")
+        }
+        assertEquals(1, resizes)
+        assertNull(missing)
+        assertTrue(state.needsFullscreenReset)
+        assertFalse(state.acceptInput(cardSize, missing))
+        assertTrue(state.acceptInput(cardSize, ProjectionRegion(0, 0, 512, 440)))
+        assertTrue(MediaCardWindowState().acceptInput(cardSize, null))
+    }
+
+    @Test fun lateExpandedBoundsAreRepairedOnceEvenWhenOutsideTheCardAndInputIsClipped() = runTest {
+        val full = PhoneProjectionSize(2708, 800, 213)
+        val stale = "[866,166][3574,966]"
+        val original = ProjectionRegion(0, 0, 512, 440)
+        val updates = mutableListOf<ProjectionRegion>()
+        var reads = 0
+        val writes = mutableListOf<String>()
+        val player = "com.luna.music"
+        suspend fun shell(cmd: String) = ExecResult(0, when {
+            cmd.startsWith("dumpsys window") -> {
+                val frame = if (++reads in 1..3) stale else "[0,0][732,628]"
+                appWindow(8, frame).replace("player", player)
+            }
+            cmd.startsWith("dumpsys input") -> {
+                val frame = if (reads <= 3) "[690,166][732,255]" else "[0,0][512,440]"
+                "displayId=8, frame=$frame, globalScale=1"
+            }
+            cmd == "am stack list" -> lunaStack.replace("displayId=8", "displayId=8 mWindowingMode=freeform")
+                .replace("[0,0][732,628]", stale)
+            else -> { writes += cmd; "" }
+        }, "")
+        MediaTaskWindow.watchProjectedAppRegion(8, player, cardSize, original, { reads < 7 },
+            onChange = { updates += it; it }, previousSize = full,
+            onRetiredBounds = { id, bounds ->
+                MediaTaskWindow.restorePaneBounds(8, player, cardSize, id, bounds, { true }, ::shell)
+            }, exec = ::shell)
+        assertEquals(listOf("am task resize 31 0 0 732 628"), writes)
+        assertEquals(listOf(original), updates)
+    }
+
+    @Test fun retiredWindowWithoutTaskIdCannotPublishClippedInputAsTheNewCard() = runTest {
+        val full = PhoneProjectionSize(2708, 800, 213)
+        val updates = mutableListOf<ProjectionRegion>()
+        var reads = 0
+        MediaTaskWindow.watchProjectedAppRegion(8, "player", cardSize, null, { reads < 8 },
+            onChange = { updates += it; it }, previousSize = full,
+            onRetiredBounds = { _, _ -> error("missing task id") }) { cmd ->
+            ExecResult(0, when {
+                cmd.startsWith("dumpsys window") -> appWindow(8, if (++reads < 5)
+                    "[866,166][3574,966]" else "[0,0][732,628]").replace(" taskId=31", "")
+                cmd.startsWith("dumpsys input") -> if (reads < 5) "displayId=8, frame=[690,166][732,255],"
+                    else "displayId=8, frame=[0,0][512,440],"
+                else -> error(cmd)
+            }, "")
+        }
+        assertEquals(listOf(ProjectionRegion(0, 0, 512, 440)), updates)
+    }
+
+    @Test fun repairedPaneCanRecoverWithoutInputMetadataOnlyAfterItsOwnWindowSettles() = runTest {
+        val full = PhoneProjectionSize(2708, 800, 213)
+        for (scenario in listOf("stable", "offset", "newToken", "clipped", "timeout")) {
+            var reads = 0
+            var repairs = 0
+            var fallbacks = 0
+            MediaTaskWindow.watchProjectedAppRegion(8, "player", cardSize, null, { reads < 17 },
+                onChange = { error("no compositor region") }, previousSize = full,
+                onMissingInput = { assertTrue(reads >= 13); fallbacks++ },
+                onRetiredBounds = { _, _ -> repairs++; true }) { cmd ->
+                ExecResult(0, when {
+                    cmd.startsWith("dumpsys window") -> when (++reads) {
+                        in 1..3 -> appWindow(8, "[866,166][3574,966]")
+                        in 4..8 -> ""
+                        else -> appWindow(8, if (scenario == "offset") "[30,0][732,628]" else "[0,0][732,628]")
+                            .let { if (scenario == "newToken" && reads >= 13) it.replace("abcd", "beef") else it }
+                    }
+                    cmd.startsWith("dumpsys input") && scenario == "clipped" -> "displayId=8, frame=[0,0][2708,800],"
+                    cmd.startsWith("dumpsys input") && scenario == "timeout" -> return@watchProjectedAppRegion ExecResult(-1, "", "timeout")
+                    cmd.startsWith("dumpsys input") -> ""
+                    else -> error(cmd)
+                }, "")
+            }
+            assertEquals(1, repairs)
+            assertEquals(scenario, if (scenario == "stable") 1 else 0, fallbacks)
+        }
+    }
+
+    @Test fun transientCardFramesWithDifferentTokensCannotResizeFullscreenOrSetItsTouchTransform() = runTest {
+        val full = PhoneProjectionSize(2708, 800, 213)
+        var reads = 0
+        val updates = mutableListOf<ProjectionRegion>()
+        MediaTaskWindow.watchProjectedAppRegion(8, "player", full, null, { reads < 5 },
+            onChange = { updates += it; it }, previousSize = cardSize,
+            onRetiredBounds = { _, _ -> error("no stable former window") }) { cmd ->
+            ExecResult(0, when {
+                cmd.startsWith("dumpsys window") -> when (++reads) {
+                    1 -> appWindow(8, "[0,0][732,628]")
+                    2 -> appWindow(8, "[0,0][732,628]").replace("abcd", "beef")
+                    else -> appWindow(8, "[0,0][2708,800]")
+                }
+                cmd.startsWith("dumpsys input") -> {
+                    assertTrue(reads > 2)
+                    "displayId=8, frame=[0,0][1896,560], globalScale=1"
+                }
+                else -> error(cmd)
+            }, "")
+        }
+        assertEquals(listOf(ProjectionRegion(0, 0, 1896, 560)), updates)
+    }
+
+    @Test fun delayedBoundsCannotResizeAReplacedOrMovedTaskOrAClosedPane() = runTest {
+        val live = lunaStack.replace("displayId=8", "displayId=8 mWindowingMode=freeform")
+        for (stack in listOf(live.replace("displayId=8", "displayId=0"), live.replace("taskId=31", "taskId=32"),
+            live.replace("freeform", "fullscreen"), live.replace("732,628", "2708,800"), live + "\n" + stacks(8),
+            live.replace("ComponentInfo{com.luna.music", "ComponentInfo{other"), live)) {
+            var active = true
+            assertFalse(MediaTaskWindow.restorePaneBounds(8, "com.luna.music", PhoneProjectionSize(2708, 800, 213),
+                31, "[0,0][732,628]", { active }) { cmd ->
+                assertEquals("am stack list", cmd)
+                if (stack == live) active = false
+                ExecResult(0, stack, "")
+            })
+        }
+    }
+
+    @Test fun fullscreenWaitsForTheSameTaskAndDelayedBoundsWithoutRepeatingTheResize() = runTest {
+        var reads = 0
+        var resizes = 0
+        var modes = 0
+        assertTrue(MediaTaskWindow.expand(8, "com.luna.music", 2708, 800, { true }) { cmd ->
+            ExecResult(0, when (cmd) {
+                "am stack list" -> when (++reads) {
+                    1, 3, 4 -> lunaStack
+                    2, 5 -> lunaStack.replace("visible=true", "visible=false")
+                    else -> lunaStack.replace("732,628", "2708,800")
+                }
+                "wm set-display-windowing-mode -d 8 5" -> { modes++; "" }
+                "am task resize 31 0 0 2708 800" -> { resizes++; "" }
+                "wm get-display-windowing-mode -d 8" -> "windowing mode=freeform"
+                else -> error(cmd)
+            }, "")
+        })
+        assertEquals(1, modes)
+        assertEquals(1, resizes)
+    }
+
+    @Test fun fullscreenSidebarsCanBeFittedAfterTheSystemRestoresAPortraitWindow() = runTest {
+        val full = PhoneProjectionSize(2708, 800, 213)
+        val bars = ProjectionRegion(1026, 0, 1682, 800)
+        var modes = 0
+        val state = MediaCardWindowState()
+        val region = state.fitPlayerCard(8, "com.luna.music", full, bars, { true }) { cmd ->
+            ExecResult(0, when {
+                cmd == "am stack list" -> lunaStack.replace("732,628", "2708,800")
+                cmd == "wm set-display-windowing-mode -d 8 5" -> { modes++; "" }
+                cmd == "wm get-display-windowing-mode -d 8" -> "windowing mode=freeform"
+                cmd.startsWith("dumpsys window") -> appWindow(8, "[0,0][2708,800]").replace("player", "com.luna.music")
+                cmd.startsWith("dumpsys input") -> "displayId=8, frame=[0,0][1896,560],"
+                else -> error(cmd)
+            }, "")
+        }
+        assertEquals(1, modes)
+        assertEquals(ProjectionRegion(0, 0, 1896, 560), region)
+    }
+
+    @Test fun initialMeasurementRejectsClippedOldWindowEvenWhenItsInputMatchesTheNewAspect() = runTest {
+        var reads = 0
+        val result = MediaTaskWindow.projectedAppRegion(8, "player", cardSize, { true }, resizingPlayer = true,
+            previousSize = PhoneProjectionSize(2708, 800, 213)) { cmd ->
+            ExecResult(0, when {
+                cmd.startsWith("dumpsys window") -> appWindow(8, if (++reads <= 2) "[866,166][3574,966]" else "[0,0][732,628]")
+                cmd.startsWith("dumpsys input") -> if (reads <= 2) "displayId=8, frame=[0,0][732,628],"
+                    else "displayId=8, frame=[0,0][512,440],"
+                else -> error(cmd)
+            }, "")
+        }
+        assertEquals(ProjectionRegion(0, 0, 512, 440), result)
+        assertEquals(4, reads)
+    }
+
+    @Test fun rapidSwitchWaitsPastBothTheAnimationAndThePriorCardCrop() = runTest {
+        val old = ProjectionRegion(0, 28, 317, 138)
+        val full = PhoneProjectionSize(2708, 800, 213)
+        for (size in listOf(full, PhoneProjectionSize(1108, 384, 170))) {
+            val expanding = size == full
+            var reads = 0
+            val region = MediaTaskWindow.projectedAppRegion(8, "player", size, { true },
+                resizingPlayer = true, retiredRegion = old.takeIf { expanding }) { cmd ->
+                ExecResult(0, when {
+                    cmd.startsWith("dumpsys window") -> appWindow(8, "[0,0][${size.width},${size.height}]")
+                    cmd.startsWith("dumpsys input") -> when {
+                        ++reads <= 2 -> "displayId=8, frame=[0,28][317,138],"
+                        reads <= 4 || !expanding -> "displayId=8, frame=[0,0][776,269],"
+                        else -> "displayId=8, frame=[0,0][1896,560],"
+                    }
+                    else -> error(cmd)
+                }, "")
+            }
+            assertEquals(if (expanding) ProjectionRegion(0, 0, 1896, 560) else ProjectionRegion(0, 0, 776, 269), region)
+        }
+    }
+
+    @Test fun expandingCardWaitsForFreshInputBoundsEvenIfOldBoundsLookStable() = runTest {
+        val old = ProjectionRegion(0, 0, 776, 269)
+        val size = PhoneProjectionSize(2708, 800, 213)
+        var reads = 0
+        val region = MediaTaskWindow.projectedAppRegion(8, "player", size, { true }, retiredRegion = old) { cmd ->
+            ExecResult(0, when {
+                cmd.startsWith("dumpsys window") -> appWindow(8, "[0,0][2708,800]")
+                cmd.startsWith("dumpsys input") -> if (++reads <= 3) "displayId=8, frame=[0,0][776,269],"
+                    else "displayId=8, frame=[0,0][1896,560],"
+                else -> error(cmd)
+            }, "")
+        }
+        assertEquals(5, reads)
+        assertEquals(ProjectionRegion(0, 0, 1896, 560), region)
+        val fit = requireNotNull(MediaCardProjection.WindowViewport(size, region, false).fitRegion(2708, 800))
+        assertTrue(fit.width >= 2707 && fit.height >= 799)
+        assertEquals(948, requireNotNull(region).sourceX(1354f - fit.left, fit.width))
+        assertEquals(280, region.sourceY(400f - fit.top, fit.height))
+    }
+
+    @Test fun interruptedExpansionDoesNotTreatPendingResetAsConfirmedFreeform() = runTest {
+        val state = MediaCardWindowState().apply { needsFullscreenReset = true }
+        var mode = "fullscreen"
+        var changes = 0
+        val result = state.fitPlayerCard(8, "com.luna.music", cardSize, null, { true }) { cmd ->
+            ExecResult(0, when {
+                cmd == "am stack list" -> lunaStack.replace("displayId=8", "displayId=8 mWindowingMode=$mode")
+                cmd == "wm set-display-windowing-mode -d 8 5" -> { changes++; mode = "freeform"; "" }
+                cmd == "wm get-display-windowing-mode -d 8" -> "windowing mode=$mode"
+                cmd.startsWith("dumpsys window") -> appWindow(8, "[0,0][732,628]").replace("player", "com.luna.music")
+                cmd.startsWith("dumpsys input") -> if (mode == "freeform") "displayId=8, frame=[0,0][512,440],"
+                    else "displayId=8, frame=[109,0][624,628],"
+                else -> error(cmd)
+            }, "")
+        }
+        assertEquals(1, changes)
+        assertEquals(ProjectionRegion(0, 0, 512, 440), result)
+    }
+
+    @Test fun paneChangeCannotConfirmAnAppWithAnotherPackageOnTop() = runTest {
+        val other = lunaStack.replace("ComponentInfo{com.luna.music/", "ComponentInfo{other/")
+        assertFalse(MediaTaskWindow.confirmLaunch(8, "com.luna.music", { true }, readStacks = { other }) {
+            fail("Must not resize another app")
+        })
+        var stacks = lunaStack
+        assertFalse(MediaTaskWindow.confirmLaunch(8, "com.luna.music", { true }, readStacks = { stacks }) {
+            stacks = other
+        })
+    }
+
     @Test fun returningWhilePlayerIsStartingWaitsForExclusiveOwnership() = runTest {
         for (cancel in listOf(false, true)) {
             val state = MediaCardWindowState().apply { needsFullscreenReset = true }
@@ -317,6 +632,21 @@ class MediaTaskWindowTest {
         assertEquals(listOf("am task resize 31 0 0 2691 800"), commands.filter { it.startsWith("am task resize") })
     }
 
+    @Test fun expandedAppKeepsAStableCompatibilityCropAfterWaitingOutAnimation() = runTest {
+        var reads = 0
+        val region = MediaTaskWindow.resizeExpandedApp(8, "player", 2708, 800, { true }) { cmd ->
+            ExecResult(0, when {
+                cmd == "am stack list" -> stacks(8)
+                cmd.startsWith("am task resize") -> ""
+                cmd.startsWith("dumpsys window") -> appWindow(8, "[0,0][2708,800]")
+                cmd.startsWith("dumpsys input") -> if (++reads <= 2) "displayId=8, frame=[0,28][317,138],"
+                    else "displayId=8, frame=[400,0][2308,800],"
+                else -> error(cmd)
+            }, "")
+        }
+        assertEquals(ProjectionRegion(400, 0, 2308, 800), region)
+    }
+
     @Test fun expandedAppToleratesSlowColdStartBeyondPreviousEightAttempts() = runTest {
         var windowReads = 0
         val region = MediaTaskWindow.resizeExpandedApp(8, "ru.yandex.yandexnavi", 1289, 540, { true }) { command ->
@@ -394,6 +724,63 @@ class MediaTaskWindowTest {
         assertEquals(ProjectionRegion(0, 0, 1884, 560), region)
         assertEquals(1, resizes)
         assertEquals(2, stackReads)
+    }
+
+    @Test fun lostResizeReplyPollsWindowAndInputWithoutResubmittingColdOrWarmWrites() = runTest {
+        val landscape = "[0,0][2691,800]"
+        val portrait = "[344,144][1552,2076]"
+        for (warm in listOf(false, true)) {
+            var resizes = 0
+            var reads = 0
+            var inputs = 0
+            val region = MediaTaskWindow.resizeExpandedApp(8, "player", 2691, 800, { true }) { command ->
+                when (command) {
+                    "am stack list" -> ExecResult(0, stacks(8).replace("[0,0][1,1]", if (warm) landscape else portrait), "")
+                    "am task resize 31 0 0 2691 800" -> {
+                        resizes++
+                        ExecResult(if (warm) 124 else -1, "", "timeout", unconfirmed = true)
+                    }
+                    "dumpsys window 'player'" -> ExecResult(0, appWindow(8, if (++reads <= 5) portrait else landscape), "")
+                    "dumpsys input | grep -F 'name=abcd player/'" -> {
+                        inputs++
+                        ExecResult(0, "name=abcd player/player.UI, id=42, displayId=8, frame=[0,0][1884,560], globalScale=1", "")
+                    }
+                    else -> error(command)
+                }
+            }
+            assertEquals(ProjectionRegion(0, 0, 1884, 560), region)
+            assertEquals(1, resizes)
+            assertEquals(2, inputs)
+        }
+    }
+
+    @Test fun expandedResizeRejectsAReplacementRootEvenIfTheTaskIdIsReused() = runTest {
+        val landscape = "[0,0][2691,800]"
+        var stackReads = 0
+        assertNull(MediaTaskWindow.resizeExpandedApp(8, "player", 2691, 800, { true }) { command ->
+            ExecResult(0, when (command) {
+                "am stack list" -> if (++stackReads == 1) stacks(8).replace("[0,0][1,1]", landscape)
+                    else stacks(8).replace("id=42", "id=53")
+                "dumpsys window 'player'" -> appWindow(8, "[344,144][1552,2076]")
+                else -> error("old resize $command")
+            }, "")
+        })
+        assertEquals(2, stackReads)
+    }
+
+    @Test fun lateModeReplyOrChangedTaskCannotResizeAReplacementPane() = runTest {
+        for (retired in listOf(true, false)) {
+            var active = true
+            var reads = 0
+            assertFalse(MediaTaskWindow.expand(8, "player", 2691, 800, { active }) { command ->
+                ExecResult(0, when (command) {
+                    "am stack list" -> if (++reads == 1) stacks(8) else stacks(8).replace("taskId=31", "taskId=53")
+                    "wm set-display-windowing-mode -d 8 5" -> { active = !retired; "" }
+                    else -> error("late write $command")
+                }, "")
+            })
+            assertEquals(if (retired) 1 else 2, reads)
+        }
     }
 
     @Test fun aRetiredProjectionNeverIssuesASecondResize() = runTest {
@@ -541,6 +928,34 @@ class MediaTaskWindowTest {
         assertTrue(moved)
     }
 
+    @Test fun onlyVerifiedPhonePlayerCanRelyOnDisplayRemovalForReturn() = runTest {
+        val pkg = "com.luna.music"
+        for (case in listOf("phone", "explicit", "idle", "foreign", "shared")) {
+            val source = if (case == "idle") 2 else 0
+            fun stack(display: Int) = lunaStack.replace("displayId=8", "displayId=$display mWindowingMode=fullscreen")
+            val original = MediaTaskWindow.tasks(stack(source))
+            var moved = false
+            val reports = mutableListOf<String>()
+            assertTrue(MediaTaskWindow.restoreBeforeRelease(8, pkg, original, true, null, false,
+                systemReturn = case != "explicit", keepNewTasksOnDisplay = true, reportWindow = { reports += it }) { cmd ->
+                ExecResult(0, when (cmd) {
+                    "wm set-display-windowing-mode -d 8 1" -> ""
+                    "wm get-display-windowing-mode -d 8" -> "windowing mode=fullscreen"
+                    "am stack list" -> when {
+                        moved -> stack(source)
+                        case == "shared" -> stack(8) + "\n" + stacks(8).replace("id=42", "id=73").replace("taskId=31", "taskId=90")
+                        case == "foreign" -> stack(8).replace("ComponentInfo{com.luna.music", "ComponentInfo{other")
+                        else -> stack(8)
+                    }
+                    "am display move-stack 42 $source" -> { moved = true; "" }
+                    else -> error(cmd)
+                }, "")
+            })
+            assertEquals(case, case == "phone", reports.any { it.startsWith("return via") })
+            assertEquals(case, case !in setOf("phone", "foreign"), moved)
+        }
+    }
+
     @Test fun customFreeformTaskReturnsBeforeItsProjectionDisplayChangesMode() = runTest {
         var moved = false
         assertTrue(MediaTaskWindow.restoreBeforeRelease(
@@ -627,6 +1042,84 @@ class MediaTaskWindowTest {
             assertEquals(failFullscreen, window.needsFullscreenReset)
             assertEquals(false, window.shortVideo?.restoreIgnoreOrientation)
         }
+    }
+
+    @Test fun cleanupVerifiesDelayedWindowAndTaskChangesBeforeRetrying() = runTest {
+        var modeWrites = 0
+        var modeReads = 0
+        var taskWrites = 0
+        var taskReads = 0
+        assertTrue(MediaTaskWindow.restoreBeforeRelease(8, "player", original, true, null, false) { command ->
+            when (command) {
+                "wm set-display-windowing-mode -d 8 1" -> {
+                    modeWrites++
+                    ExecResult(-1, "", "timeout", unconfirmed = true)
+                }
+                "wm get-display-windowing-mode -d 8" -> {
+                    val mode = if (++modeReads == 1) "freeform" else "fullscreen"
+                    ExecResult(0, "display windowing mode=$mode for displayId=8", "")
+                }
+                "am stack list" -> ExecResult(0, stacks(if (++taskReads < 3) 8 else 2), "")
+                "am display move-stack 42 2" -> {
+                    taskWrites++
+                    ExecResult(-1, "", "timeout", unconfirmed = true)
+                }
+                else -> error(command)
+            }
+        })
+        assertEquals(1, modeWrites)
+        assertEquals(2, modeReads)
+        assertEquals(1, taskWrites)
+        assertEquals(3, taskReads)
+    }
+
+    @Test fun cleanupRetriesOnlyReadWhileTheOriginalMoveIsPending() = runTest {
+        var now = 0L
+        var moved = false
+        var writes = 0
+        val guard = MediaTaskWindow.ReleaseGuard { now }
+        val cleanup = MediaCardRelease({ true }, {
+            MediaTaskWindow.restoreBeforeRelease(8, "player", original, false, null, false, guard = guard) { command ->
+                when (command) {
+                    "am stack list" -> ExecResult(0, stacks(if (moved) 2 else 8), "")
+                    "am display move-stack 42 2" -> { writes++; ExecResult(-1, "", "timeout", unconfirmed = true) }
+                    else -> error(command)
+                }
+            }
+        }, { true })
+        assertFalse(cleanup.attempt())
+        now = 2_999L
+        assertFalse(cleanup.attempt())
+        moved = true
+        assertTrue(cleanup.attempt())
+        assertEquals(1, writes)
+    }
+
+    @Test fun unconfirmedRemovalCannotTargetReusedRootsOrBlockAnotherLease() = runTest {
+        var now = 0L
+        var current = stacks(8)
+        var writes = 0
+        val guard = MediaTaskWindow.ReleaseGuard { now }
+        suspend fun attempt() = MediaTaskWindow.restoreBeforeRelease(
+            8, "player", original, false, null, true, guard = guard,
+        ) { command ->
+            when (command) {
+                "am stack list" -> ExecResult(0, current, "")
+                "am stack remove 42" -> { writes++; ExecResult(124, "", "timeout", unconfirmed = true) }
+                else -> error("replacement command $command")
+            }
+        }
+        assertFalse(attempt())
+        now = 3_000L
+        current = stacks(8).replace("taskId=31", "taskId=77")
+        assertFalse(attempt())
+        assertTrue(MediaTaskWindow.ReleaseGuard { now }.mayWrite(MediaTaskWindow.tasks(current), 8))
+        current = stacks(8).replace("id=42", "id=53")
+        assertFalse(attempt())
+        assertEquals(1, writes)
+        current = stacks(8)
+        assertFalse(attempt())
+        assertEquals(2, writes)
     }
 
     @Test fun disconnectedWindowCleanupWaitsToMoveTheOriginalTaskBeforeReleasingTheDisplay() = runBlocking {
@@ -741,6 +1234,18 @@ class MediaTaskWindowTest {
         assertTrue(prepared)
     }
 
+    @Test fun resizeCanCompleteThePendingLaunchOnlyOnTheOriginalTexture() {
+        val handoff = ProjectionSurfaceHandoff<Any> { error("released") }
+        val texture = Any()
+        assertTrue(handoff.canObserve(texture, texture))
+        assertFalse(handoff.canObserve(texture, Any()))
+        assertFalse(handoff.canObserve(texture, null))
+        handoff.prepare(texture)
+        assertTrue(handoff.canObserve(texture, null))
+        handoff.finish()
+        assertFalse(handoff.canObserve(texture, null))
+    }
+
     @Test fun playerPaneHandoffKeepsConfirmationOnTheOriginalDisplay() = runTest {
         val old = Any()
         val released = mutableListOf<Any>()
@@ -760,6 +1265,39 @@ class MediaTaskWindowTest {
         handoff.finish()
         assertEquals(listOf(old), released)
         assertFalse(handoff.isPending(old))
+    }
+
+    @Test fun retiringDuringExpansionDoesNotInvalidateAnAlreadyMovedTask() = runTest {
+        for (pkg in listOf("com.luna.music", "com.ss.android.ugc.aweme", "example.app")) {
+            val original = Any()
+            val card = Any()
+            val released = mutableListOf<Any>()
+            val handoff = ProjectionSurfaceHandoff<Any> { released += it }
+            handoff.beginUpdate(original)
+            var current = original
+            val stacks = lunaStack.replace("com.luna.music", pkg)
+            val commands = mutableListOf<String>()
+            val confirmed = MediaTaskWindow.confirmLaunch(8, pkg,
+                stillOpen = { handoff.canObserve(original, current) },
+                readStacks = { stacks }, player = MusicApps.isKnownPlayer(pkg)) {
+                val expanded = MediaTaskWindow.expand(8, pkg, 2708, 800, { current === original }) { cmd ->
+                    commands += cmd
+                    if (cmd.startsWith("wm set-display-windowing-mode")) {
+                        handoff.prepareIfUpdating(original)
+                        assertTrue(handoff.retainOnDestroy(original))
+                        current = card
+                    }
+                    ExecResult(0, stacks, "")
+                }
+                assertFalse(expanded)
+            }
+            assertTrue(confirmed)
+            assertEquals(listOf("am stack list", "wm set-display-windowing-mode -d 8 5"), commands)
+            assertTrue(released.isEmpty())
+            handoff.endUpdate(original)
+            handoff.finish(keep = card)
+            assertEquals(listOf(original), released)
+        }
     }
 
     @Test fun launchConfirmationAcceptsReplacementActivityOnTheSameDisplay() = runBlocking {
@@ -942,6 +1480,46 @@ class MediaTaskWindowTest {
         assertFalse(MediaTaskWindow.fullscreen(8) { ExecResult(1, "", "timeout") })
     }
 
+    @Test fun lostWindowReplyAndTimedOutReadbackDoNotRepeatAnAcceptedWrite() = runTest {
+        for (lostWrite in listOf(true, false)) {
+            var writes = 0
+            var reads = 0
+            assertTrue(MediaTaskWindow.fullscreen(8) { command ->
+                if (command.startsWith("wm set-")) {
+                    writes++
+                    if (lostWrite) throw java.io.IOException("lost reply")
+                    ExecResult(0, "", "")
+                } else if (++reads == 1) ExecResult(-1, "", "timeout")
+                else ExecResult(0, "display windowing mode=fullscreen for displayId=8", "")
+            })
+            assertEquals(1, writes)
+            assertEquals(2, reads)
+        }
+    }
+
+    @Test fun unknownWindowModeWriteOnlyRetriesReadbackInTheCurrentRequest() = runTest {
+        for (applied in listOf(false, true)) {
+            var writes = 0
+            var reads = 0
+            val verified = MediaTaskWindow.freeform(8) { command ->
+                when (command) {
+                    "wm set-display-windowing-mode -d 8 5" -> {
+                        writes++
+                        ExecResult(if (applied) 124 else -1, "", "timeout", unconfirmed = true)
+                    }
+                    "wm get-display-windowing-mode -d 8" -> {
+                        val mode = if (++reads == 2 && applied) "freeform" else "fullscreen"
+                        ExecResult(0, "display windowing mode=$mode for displayId=8", "")
+                    }
+                    else -> error(command)
+                }
+            }
+            assertEquals(applied, verified)
+            assertEquals(1, writes)
+            assertEquals(2, reads)
+        }
+    }
+
     @Test fun findsVisibleAppTaskOnlyOnTheRequestedDisplay() {
         val stacks = """
             RootTask id=12 bounds=[0,0][2523,800] displayId=7 userId=0
@@ -954,6 +1532,40 @@ class MediaTaskWindowTest {
         assertEquals(17, MediaTaskWindow.visibleTask(stacks, 8, "com.ss.android.ugc.aweme")?.id)
         assertEquals("[0,0][2523,800]", MediaTaskWindow.visibleTask(stacks, 8, "com.ss.android.ugc.aweme")?.bounds)
         assertNull(MediaTaskWindow.visibleTask(stacks, 9, "com.ss.android.ugc.aweme"))
+    }
+
+    @Test fun powerLostDuringFinalVisibilityReadOnlyRechecksTheOriginalTask() = runTest {
+        val stacks = """
+            RootTask id=42 bounds=[0,0][450,690] displayId=18 userId=0
+              taskId=42: com.luna.music/.Main bounds=[0,0][450,690] userId=0 visible=true
+        """.trimIndent()
+        var prepared = 0
+        var restored = 0
+        var off = false
+        var reads = 0
+        assertTrue(MediaTaskWindow.confirmLaunch(18, "com.luna.music", { true }, readStacks = {
+            if (++reads == 2) {
+                off = true
+                null
+            } else stacks
+        }, recoverPower = {
+            if (off) { off = false; restored++; true } else false
+        }) { prepared++ })
+        assertEquals(3, reads)
+        assertEquals(1, restored)
+        assertEquals(1, prepared)
+    }
+
+    @Test fun retiredPowerProbeCannotPrepareANewPaneOrExtendPollingIndefinitely() = runTest {
+        var current = true
+        assertFalse(MediaTaskWindow.confirmLaunch(18, "com.luna.music", { current },
+            readStacks = { error("retired") }, recoverPower = { current = false; true }
+        ) { error("prepared a retired window") })
+        var reads = 0
+        assertFalse(MediaTaskWindow.confirmLaunch(18, "com.luna.music", { true },
+            readStacks = { reads++; null }, recoverPower = { true }
+        ) { error("no visible window") })
+        assertEquals(6, reads)
     }
 
     @Test fun slowPlayerAndSplashGapOnlyPrepareTheOriginalDisplayOnce() = runTest {

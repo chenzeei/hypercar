@@ -3,6 +3,7 @@
 package io.github.hypercar.spike;
 
 import android.os.ParcelFileDescriptor;
+import android.media.session.MediaSession.Token;
 import android.os.SharedMemory;
 import android.view.Surface;
 import android.view.MotionEvent;
@@ -74,7 +75,7 @@ interface ISpikeShell {
 
     /** Copy only the focused native AMap card's UID-owned layers into the caller's bounded RGBA buffer. */
     int[] captureInstrumentMap(IBinder owner, int displayId, int width, int height,
-                               int areaWidth, int areaHeight, boolean fillBackground, int cropLeft, in SharedMemory pixels);
+                               int areaWidth, int areaHeight, boolean fillBackground, int cropLeft, int cropTop, in SharedMemory pixels);
 
     ParcelFileDescriptor openCallAudio(IBinder owner, long token, long offer, String callId, int rate, ICallAudioRoute route);
     void closeCallAudio(long token, long offer);
@@ -96,7 +97,7 @@ interface ISpikeShell {
     String[] observeCarWithMap();
     /** [width, height] on success, null for a missed sample, [] for a retired CarLife+ window. */
     int[] captureCarWithMap(IBinder owner, in String[] identity,
-                           int areaWidth, int areaHeight, boolean fillBackground, int cropLeft, in SharedMemory pixels);
+                           int areaWidth, int areaHeight, boolean fillBackground, int cropLeft, int cropTop, in SharedMemory pixels);
     /** Media pipe includes a byte count and CLOCK_MONOTONIC sample timestamp per block. */
     ParcelFileDescriptor[] startTimedAudioCapture(IBinder owner, int navigationUid);
 
@@ -130,4 +131,32 @@ interface ISpikeShell {
     boolean sameShortVideoTarget(IBinder first, IBinder second);
     String restoreCurrentProjectionPower(IBinder owner, int displayId, IMapCardTouchAdmission admission);
     String detachMapSurface(IBinder owner, int displayId, IMapCardTouchAdmission admission);
+    /** Visible guidance fields from the caller's dedicated Baidu map display only. */
+    String readBaiduGuidance(IBinder owner, int displayId);
+    /** Read-only final check of a previously identified Xiaomi CarWith map window. */
+    boolean matchesCarWithMapWindow(IBinder owner, in String[] identity);
+    /** Second-stage recovery only for an owned, isolated home display. */
+    String reconnectLockedHomeSurface(IBinder owner, int displayId, in Surface surface, IMapCardTouchAdmission admission);
+    /** Re-submit only the current home or fullscreen map output, without resizing it. */
+    boolean refreshLockedProjectionSurface(IBinder owner, int displayId, in Surface surface, boolean map, IMapCardTouchAdmission admission);
+    /** Only a visible app pane, never the map, home or an idle player display. */
+    String restoreCurrentMediaPower(IBinder owner, int displayId, IMapCardTouchAdmission admission);
+    /** Require complete output evidence for Corsair. Never downgrade to the legacy query. */
+    int[] corsairDivertedPlaybackCounts();
+    boolean seekAppleMusic(in Token token, String mediaId, long positionMs, IPlaybackMediaRefreshAdmission admission);
+    /** Finish only the verified UCar display; never stop the package. */
+    String closeUcarDisplay(IBinder owner, int displayId, boolean retiring, boolean finishUcar,
+                            boolean lastAttempt, IMapCardTouchAdmission admission);
+    String reconnectAmapSurface(IBinder owner, int displayId, in Surface surface, IMapCardTouchAdmission admission);
+    /** Only re-focus an existing map task on its own display. Never launch an activity. */
+    String restoreMapFocus(IBinder owner, int displayId, int taskId, long issuedMs, IMapCardTouchAdmission admission);
+    /** Only a verified Xiaomi CarWith Baidu window, never a display ID supplied on its own. */
+    String readCarWithBaiduGuidance(IBinder owner, in String[] identity);
+    /** Verify the foreground task of a leased self-drawn map display. */
+    int currentInstrumentTask(IBinder owner, int displayId, String mapId);
+    /** The owner and target kind must match the actual virtual display, never the home display. */
+    String touchProjection(IBinder owner, int displayId, in MotionEvent event, boolean media,
+                           boolean waitForFinish, IMapCardTouchAdmission admission);
+    String restoreProjectionFocus(IBinder owner, int displayId, int taskId, String packageName,
+                                  boolean media, long issuedMs, IMapCardTouchAdmission admission);
 }

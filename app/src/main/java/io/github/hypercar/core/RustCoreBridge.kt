@@ -182,6 +182,7 @@ object RustCoreBridge {
     external fun nativeCarWithInitialLaunchFinished(owner: Long)
     external fun nativeCarWithNeedsInitialEntry(owner: Long): Boolean
     external fun nativeCarWithReopenCurrent(owner: Long, ticket: Long): Boolean
+    external fun nativeHonorSplash(owner: Long, ticket: Long): Long
     external fun nativeSystemListenerRefused(owner: Long, ticket: Long): Boolean
     external fun nativeCarWithSubmitReopen(owner: Long, ticket: Long): Boolean
     external fun nativeCarWithFinishReopen(owner: Long, ticket: Long)
@@ -257,6 +258,7 @@ object RustCoreBridge {
     external fun nativeWifiIap2HudWriteStarted(id: Long, generation: Long, ticket: Long): Boolean
     external fun nativePublishCarWithGps(id: Long, fields: LongArray?)
     external fun nativeWifiIap2PeerSyn(id: Long)
+    external fun nativeCcncWheel(id: Long, generation: Long, gear: Int, metersPerSecond: Double, receivedAtMillis: Long)
     external fun nativeSendWifiIap2Detect(id: Long, generation: Long): Boolean
 
     external fun nativeOfferFocus(token: Long, x: Int, y: Int, w: Int, h: Int, heading: Int): Boolean

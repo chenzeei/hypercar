@@ -5,6 +5,43 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class EngineCallbackGateTest {
+    @Test fun nativeMediaFollowsOnlyTheActiveProjectionAndItsStartupChoice() {
+        val gate = EngineCallbackGate()
+        val first = gate.begin(nativeMedia = true)
+        assertFalse(gate.nativeMediaActive())
+        gate.setProjection(first, true)
+        assertTrue(gate.nativeMediaActive())
+        val second = gate.begin()
+        gate.setProjection(second, true)
+        gate.setProjection(first, true)
+        assertFalse(gate.nativeMediaActive())
+        val third = gate.begin(nativeMedia = true)
+        gate.setProjection(third, true)
+        gate.retireIfCurrent(second) { fail("stale cleanup") }
+        assertTrue(gate.nativeMediaActive())
+        gate.endConnection { true }
+        assertFalse(gate.nativeMediaActive())
+    }
+
+    @Test fun cancelledStartupCannotRetireTheReplacementAudioOrItsCapabilities() {
+        val gate = EngineCallbackGate()
+        val first = gate.begin()
+        gate.setProjection(first, true)
+        var closed = 0
+        assertTrue(gate.bindHeadset(first, java.io.Closeable { closed++ }))
+        val next = gate.begin()
+        gate.setProjection(next, true)
+        assertEquals(1, closed)
+        assertFalse(gate.bindHeadset(first, java.io.Closeable { error("old binding") }))
+        assertTrue(gate.bindHeadset(next, java.io.Closeable { closed++ }))
+        gate.retireIfCurrent(first) { fail("late cancellation cleared current capabilities") }
+        assertEquals(next, gate.projectionOwner.value)
+        assertEquals(1, closed)
+        gate.retireIfCurrent(next) {}
+        assertEquals(2, closed)
+        assertNull(gate.projectionOwner.value)
+    }
+
     @Test fun projectionRetirementIsImmediateAndCannotBeUndoneByTheOldEngine() {
         val gate = EngineCallbackGate()
         val first = gate.begin()
@@ -77,6 +114,10 @@ class EngineCallbackGateTest {
                 }
             }
             assertTrue(entered.await(2, java.util.concurrent.TimeUnit.SECONDS))
+            // Shell/UI admission checks must remain available during delivery while
+            // actually replacing the engine must still wait for that delivery to end.
+            val check = executor.submit<Boolean> { gate.isCurrent(old) }
+            assertTrue(check.get(1, java.util.concurrent.TimeUnit.SECONDS))
             val next = executor.submit<Long> { gate.begin() }
             assertThrows(java.util.concurrent.TimeoutException::class.java) {
                 next.get(100, java.util.concurrent.TimeUnit.MILLISECONDS)

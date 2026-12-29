@@ -1,10 +1,68 @@
 package io.github.hypercar.carui
 
+import kotlinx.coroutines.CancellationException
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.StampedLock
 
+/** A cold UCar task and its phone fallback share the same display across divider changes.
+ * Only an explicit failure may trigger the fallback. A missing reply can mean UCar is live. */
+internal enum class SplitAmapStart { UCAR, PHONE, RETIRED, UNCONFIRMED, REJECTED }
+
+internal fun amapStartRejected(reply: String) =
+    reply.startsWith("ERR map activity exit=") || reply == "ERR ActivityManager unavailable"
+
+// Only a known cold phone task can use the clear-task splash and orientation overrides.
+// A visible map on this display needs no new activity at all.
+internal fun splitAmapPhoneEntry(preferred: MapProvider, displayId: Int,
+                                tasks: List<MediaTaskWindow.Task>?, navigating: Boolean): AmapEntry? = when {
+    tasks != null && MapApps.hasMapTask(tasks, displayId, MapProvider.AMAP) -> null
+    navigating || tasks == null || tasks.any { it.involves(MapProvider.AMAP.packageName) } -> AmapEntry.PHONE_LAUNCHER
+    else -> phoneFallbackEntry(preferred)
+}
+
+internal suspend fun finishSplitAmapStart(
+    ucar: String,
+    ownsLaunch: () -> Boolean,
+    confirmTask: suspend () -> Boolean,
+    preparePhone: suspend () -> AmapEntry?,
+    startPhone: (AmapEntry, () -> Boolean) -> String,
+): SplitAmapStart {
+    suspend fun confirm(entry: SplitAmapStart): SplitAmapStart {
+        if (!ownsLaunch()) return SplitAmapStart.RETIRED
+        val confirmed = try {
+            confirmTask()
+        } catch (error: Exception) {
+            if (error is CancellationException) throw error
+            false // A failed task lookup cannot authorize releasing the display or another launch.
+        }
+        return when {
+            !ownsLaunch() -> SplitAmapStart.RETIRED
+            confirmed -> entry
+            else -> SplitAmapStart.UNCONFIRMED
+        }
+    }
+    // A successful reply or a task already on this display survives retirement
+    // of its requesting pane. Neither result authorizes publishing to that pane.
+    if (ucar.startsWith("OK")) return SplitAmapStart.UCAR
+    if (!ownsLaunch() || ucar.startsWith("SKIP")) return SplitAmapStart.RETIRED
+    if (!amapStartRejected(ucar)) return confirm(SplitAmapStart.UCAR)
+    val entry = preparePhone()
+    if (entry == null) return SplitAmapStart.PHONE
+    if (!ownsLaunch()) return SplitAmapStart.RETIRED
+    val reply = startPhone(entry, ownsLaunch)
+    return when {
+        reply.startsWith("OK") -> SplitAmapStart.PHONE
+        reply.startsWith("SKIP") -> SplitAmapStart.RETIRED
+        amapStartRejected(reply) -> SplitAmapStart.REJECTED
+        else -> confirm(SplitAmapStart.PHONE)
+    }
+}
+
 /** Texture callbacks run on the UI thread. The map worker installs and retires outputs under its mutex. */
-internal class MapCardTargets<T : Any>(private val instrument: InstrumentMapSource) {
+internal class MapCardTargets<T : Any>(
+    private val instrument: InstrumentMapSource,
+    private val onCardRetired: () -> Unit = {},
+) {
     // The same TextureView may outlive a route, a temporary detach, or the whole video engine.
     // Keep callbacks already running confined to their original frame record.
     class Frames(val probe: MapPreview.CardFirstFrame? = null, private val fromNs: Long = 0L,
@@ -23,7 +81,10 @@ internal class MapCardTargets<T : Any>(private val instrument: InstrumentMapSour
         }
     }
 
-    class Target<T : Any>(val texture: T, val width: Int, val height: Int) {
+    class Target<T : Any>(val texture: T, val width: Int, val height: Int,
+                          private val desktopSession: MapLaunchSession? = null) {
+        fun current() = desktopSession == null || desktopSession === MapApps.launchSession
+        fun belongsTo(session: MapLaunchSession) = desktopSession === session
         @Volatile var frames = Frames()
         val lastFrameAtMs get() = frames.lastAtMs
         val firstFrame get() = frames.probe
@@ -34,11 +95,12 @@ internal class MapCardTargets<T : Any>(private val instrument: InstrumentMapSour
     @Volatile var routed: Target<T>? = null
         private set
 
-    fun show(texture: T, width: Int, height: Int, resize: Boolean): Target<T>? {
+    fun show(texture: T, width: Int, height: Int, resize: Boolean, desktopSession: MapLaunchSession? = null): Target<T>? {
         val current = visible
         if (width <= 0 || height <= 0 || resize && current?.texture !== texture) return null
         if (current != null && current.texture === texture && current.width == width && current.height == height) return null
-        val next = Target(texture, width, height)
+        val next = Target(texture, width, height, desktopSession)
+        if (!next.current()) return null
         instrument.cardVisibilityChanged {
             visible = next
             true
@@ -55,19 +117,36 @@ internal class MapCardTargets<T : Any>(private val instrument: InstrumentMapSour
     }
 
     fun install(next: Target<T>): Boolean {
-        if (visible !== next) return false
+        if (visible !== next || !next.current()) return false
+        // The old texture can be replaced without a detach, including during a
+        // deferred lock-screen layout. Retire its observer before closing the bridge.
+        if (routed != null && routed !== next) onCardRetired()
         routed = next
         return true
     }
 
     fun retire(texture: T): Boolean {
         if (routed?.texture !== texture) return false
+        onCardRetired()
         routed = null
         return true
     }
 
+    // During a split resize the old view can already be detached when the
+    // shell admits the launch. Only the worker holding the route lock may
+    // finish starting the task. Never use this check for pixels or input.
+    fun ownsSplitLaunch(card: Target<T>, session: MapLaunchSession): Boolean =
+        routed === card && card.belongsTo(session) && session === MapApps.launchSession &&
+            visible?.belongsTo(session) != false
+
+    fun outputVisibility(layout: MapPresentation): () -> Boolean {
+        if (layout == MapPresentation.FULLSCREEN) return { true }
+        val card = routed
+        return { card != null && visible === card && routed === card && card.current() }
+    }
+
     fun frameTarget(texture: T): Target<T>? =
-        visible?.takeIf { it === routed && it.texture === texture }
+        visible?.takeIf { it === routed && it.texture === texture && it.current() }
 
     fun readyForTouch(texture: T, width: Int, height: Int): Boolean {
         val current = frameTarget(texture) ?: return false
@@ -78,8 +157,7 @@ internal class MapCardTargets<T : Any>(private val instrument: InstrumentMapSour
 
 /** One immutable input binding per card surface handoff; a gesture never retargets mid-stream. */
 internal class MapCardInputState {
-    class Binding(val source: Any, val displayId: Int, val width: Int, val height: Int,
-                  val autoControls: AutoCardHitTest? = null) {
+    class Binding(val source: Any, val displayId: Int, val width: Int, val height: Int) {
         fun scaleFrom(viewWidth: Int, viewHeight: Int): Pair<Float, Float> {
             require(viewWidth > 0 && viewHeight > 0)
             return width.toFloat() / viewWidth to height.toFloat() / viewHeight
@@ -89,10 +167,9 @@ internal class MapCardInputState {
     @Volatile var current: Binding? = null
         private set
 
-    fun bind(source: Any, displayId: Int, width: Int, height: Int, autoDpi: Int? = null) {
+    fun bind(source: Any, displayId: Int, width: Int, height: Int) {
         require(displayId > 0 && width > 0 && height > 0)
-        val controls = autoDpi?.takeIf { it > 0 }?.let { AutoCardHitTest(width, height, it) }
-        current = Binding(source, displayId, width, height, controls)
+        current = Binding(source, displayId, width, height)
     }
 
     fun acquire(source: Any): Binding? = current?.takeIf { it.source === source }
@@ -104,10 +181,47 @@ internal class MapCardInputState {
 
 }
 
-/** Publishes the routed AMap display independently of card touch input. */
+/** Only share a texture once the map task is confirmed on this output. */
+internal class MapTaskAccess(val current: () -> Boolean) {
+    val boundAtMillis = System.currentTimeMillis()
+    @Volatile var confirmed = false
+        private set
+
+    fun confirm() {
+        if (current()) confirmed = true
+    }
+
+    // Scoped to this attachment. A lost/replaced task invalidates its texture,
+    // not the map display or the UID-filtered still-frame fallback.
+    @Volatile var frameFloorNs = Long.MIN_VALUE
+        private set
+    private var lastTask: Int? = null
+    private var lastQuery = Long.MIN_VALUE
+
+    @Synchronized fun verifyTask(task: Int, startedNs: Long, finishedNs: Long): Boolean {
+        if (!confirmed || !current() || startedNs <= lastQuery) return false
+        lastQuery = startedNs
+        val valid = task > 0 && finishedNs - startedNs in 0..120_000_000L
+        if (!valid || lastTask != null && lastTask != task) frameFloorNs = finishedNs
+        lastTask = if (valid) task else 0
+        return valid
+    }
+}
+
+/** Publishes the routed map display independently of card touch input. */
 internal class InstrumentMapSource {
-    class Binding(val displayId: Int, val width: Int, val height: Int, val presentation: MapPresentation) {
+    class Binding(val displayId: Int, val width: Int, val height: Int, val presentation: MapPresentation,
+                  val provider: MapProvider = MapProvider.AMAP, val access: MapTaskAccess? = null,
+                  private val appLayout: MapPresentation = presentation, private val displayDpi: Int? = null) {
         val generation = nextGeneration.incrementAndGet()
+        val baidu get() = access.takeIf { provider == MapProvider.BAIDU }
+        val authorized get() = !provider.needsMapTaskCheck || access?.current?.invoke() == true
+        val gpuAllowed get() = authorized && (!provider.needsMapTaskCheck || access?.confirmed == true)
+        // Only the AMap layout has a measured left-hand maneuver panel.
+        val hasGuidancePanel get() = provider.supportsAmapOutputs && appLayout == MapPresentation.FULLSCREEN
+        // A desktop card may run the full phone UCar UI on a smaller surface.
+        val phoneUCarDpi get() = displayDpi?.takeIf { provider == MapProvider.AMAP && hasGuidancePanel && it > 0 }
+        fun renewed() = Binding(displayId, width, height, presentation, provider, access, appLayout, displayDpi)
     }
 
     private val lock = StampedLock()
@@ -126,10 +240,13 @@ internal class InstrumentMapSource {
     }
 
     fun bind(displayId: Int, width: Int, height: Int, presentation: MapPresentation,
-             nativeAmap: Boolean, cardVisible: () -> Boolean) = update {
-        val binding = if (displayId > 0 && width > 0 && height > 0 && nativeAmap &&
+             nativeLayout: Boolean, provider: MapProvider? = MapProvider.AMAP,
+             access: MapTaskAccess? = null, appLayout: MapPresentation = presentation, displayDpi: Int? = null,
+             cardVisible: () -> Boolean) = update {
+        val binding = if (displayId > 0 && width > 0 && height > 0 &&
+            provider != null && provider.instrumentSource(nativeLayout) &&
             (presentation == MapPresentation.FULLSCREEN || cardVisible())
-        ) Binding(displayId, width, height, presentation) else null
+        ) Binding(displayId, width, height, presentation, provider, access, appLayout, displayDpi).takeIf { it.authorized } else null
         fullscreenOutput = binding?.takeIf { presentation == MapPresentation.FULLSCREEN }
         binding
     }
@@ -141,7 +258,7 @@ internal class InstrumentMapSource {
 
     fun setFullscreenLayoutReady(ready: Boolean) = update { current ->
         val output = fullscreenOutput ?: return@update current
-        if (ready) Binding(output.displayId, output.width, output.height, MapPresentation.FULLSCREEN) else null
+        if (ready) output.renewed() else null
     }
 
     fun clear() = update {
@@ -151,20 +268,30 @@ internal class InstrumentMapSource {
 
     /** The display and layout may survive a switch to a different native engine. */
     fun renewProjection() = update { binding ->
-        binding?.let { Binding(it.displayId, it.width, it.height, it.presentation) }
+        // Task-checked maps have a fresh query per engine. Do not carry the old query
+        // ticket across a reconnect, even while temporarily hidden for lock.
+        if (binding?.provider?.needsMapTaskCheck == true) {
+            fullscreenOutput = null
+            null
+        } else binding?.renewed()
     }
 
     fun setPausedForLock(paused: Boolean) = update { binding ->
         if (pausedForLock == paused) return@update binding
         pausedForLock = paused
-        if (paused) binding else binding?.let { Binding(it.displayId, it.width, it.height, it.presentation) }
+        if (paused) binding else binding?.renewed()
     }
 
     fun tryAcquire(expected: Binding): Long {
         val stamp = lock.tryReadLock()
-        if (stamp == 0L || current === expected) return stamp
-        lock.unlockRead(stamp)
-        return 0L
+        if (stamp == 0L) return 0L
+        var valid = false
+        try {
+            valid = current === expected && expected.authorized
+            return if (valid) stamp else 0L
+        } finally {
+            if (!valid) lock.unlockRead(stamp)
+        }
     }
 
     fun release(stamp: Long) = lock.unlockRead(stamp)
@@ -172,25 +299,4 @@ internal class InstrumentMapSource {
     private companion object {
         val nextGeneration = AtomicLong()
     }
-}
-
-/** Once a finger has dragged or a second pointer joined, lifting cannot become a card click. */
-internal class MapCardTap(private val slop: Int, private val longPressMs: Int) {
-    private var x = 0f
-    private var y = 0f
-    private var eligible = false
-
-    fun down(x: Float, y: Float) {
-        this.x = x
-        this.y = y
-        eligible = true
-    }
-
-    fun observe(x: Float, y: Float, pointers: Int) {
-        val dx = x - this.x
-        val dy = y - this.y
-        if (pointers != 1 || dx * dx + dy * dy > slop.toFloat() * slop) eligible = false
-    }
-
-    fun isTap(durationMs: Long) = eligible && durationMs in 0 until longPressMs.toLong()
 }

@@ -1,5 +1,6 @@
 package io.github.hypercar.core
 
+import io.github.hypercar.carui.MapProvider
 import io.github.hypercar.navigation.ClusterNavigationRoute
 import io.github.hypercar.navigation.ClusterRouteObservation
 import io.github.hypercar.navigation.NavigationCue
@@ -10,14 +11,25 @@ class ClusterMapVideoStateTest {
     private val idle = ClusterNavigationRoute.Status(0, false, null)
     private val turn = NavigationCue("右转", maneuver = 2, distanceMeters = 230)
 
+    @Test fun carWithBaiduClearsThePreviousAmapPanelAndTurnWithoutChangingWriteGuards() {
+        val state = ClusterMapVideoState()
+        val active = state.observe(ClusterNavigationRoute.Status(1, true, turn), true, true, false)
+        assertTrue(active.routeActive)
+        assertNotNull(active.cue)
+        val baidu = active.forCarWithWindow(contentWindow = true)
+        assertEquals(active.copy(routeActive = false, cue = null), baidu)
+        assertSame(active, active.forCarWithWindow(contentWindow = false))
+        assertSame(baidu, baidu.forCarWithWindow(contentWindow = true))
+    }
+
     @Test fun autoAndPhoneUseIndependentRouteHistoryButKeepTheSameStreamRound() {
         val state = ClusterMapVideoState()
         val phone = state.routesFor(8)
-        val auto = state.routesFor(8, auto = true)
+        val auto = state.routesFor(8, MapProvider.AMAP_AUTO)
         val cue = turn.copy(routeGeneration = 12)
         val navigating = state.observe(auto.autoRoute.update(cue), true, true, false)
         assertEquals(cue, navigating.cue)
-        assertSame(auto, state.routesFor(8, auto = true))
+        assertSame(auto, state.routesFor(8, MapProvider.AMAP_AUTO))
         val fallback = state.routesFor(8)
         assertNotSame(phone, fallback)
         val empty = ClusterRouteObservation(null, null, null)
@@ -26,13 +38,58 @@ class ClusterMapVideoStateTest {
         assertNull(cruising.cue)
         assertFalse(cruising.routeActive)
         assertNotEquals(navigating.sceneRevision, cruising.sceneRevision)
-        assertNotSame(auto, state.routesFor(9, auto = true))
+        assertNotSame(auto, state.routesFor(9, MapProvider.AMAP_AUTO))
     }
 
-    @Test fun onlyAnActiveUnboundXiaomiMapGetsTheExtendedDisplayWait() {
+    @Test fun baiduShowsCruiseWithoutNotificationsAndNeverInheritsAmapGuidance() {
+        val state = ClusterMapVideoState()
+        val absent = ClusterRouteObservation(null, null, null)
+        val link = ClusterRouteObservation(turn, 100L, null)
+        val amap = state.routesFor(8, MapProvider.AMAP)
+        val before = state.observe(amap.self.update(200, link, absent), true, true, false)
+        assertEquals(turn, before.cue)
+        val baidu = state.routesFor(8, MapProvider.BAIDU)
+        val cruise = state.observe(baidu.baidu.update(null), true, true, false)
+        assertTrue(cruise.ready)
+        assertNull(cruise.cue)
+        assertFalse(cruise.routeActive)
+        assertTrue(cruise.revision > before.revision && cruise.sceneRevision > before.sceneRevision)
+        assertEquals(before.packedStatus, cruise.packedStatus)
+        val left = turn.copy(instruction = "左转", maneuver = 1, routeGeneration = 1)
+        val guiding = state.observe(baidu.baidu.update(left), true, true, false)
+        assertEquals(left, guiding.cue)
+        assertTrue(guiding.ready && guiding.routeActive)
+        val replanned = state.observe(baidu.baidu.update(left.copy(routeGeneration = 2)), true, true, false)
+        assertTrue(replanned.sceneRevision > guiding.sceneRevision)
+        assertTrue(replanned.revision > guiding.revision)
+        val expired = state.observe(baidu.baidu.update(null), true, true, false)
+        assertFalse(expired.routeActive)
+        assertNull(expired.cue)
+        assertEquals(guiding.packedStatus, expired.packedStatus)
+        assertSame(baidu, state.routesFor(8, MapProvider.BAIDU))
+        val back = state.routesFor(8, MapProvider.AMAP)
+        assertNotSame(amap, back)
+        val restored = state.observe(back.self.update(600, absent, absent), true, true, false)
+        assertTrue(restored.ready && !restored.routeActive)
+        assertNull(restored.cue)
+        assertTrue(restored.revision > guiding.revision)
+    }
+
+    @Test fun lateWindowRecoveryRequiresReadyBaiduBinding() {
+        val state = ClusterMapVideoState()
+        val live = state.observe(idle, true, true, false, true)
+        assertEquals(0L, live.nativeFields(1, 7)[6])
+        assertEquals(1L, live.nativeFields(1, 7, contentWindow = true)[6])
+        assertEquals(0L, live.nativeFields(0, 7, contentWindow = true)[6])
+        val missing = state.observe(idle, true, false, false, true)
+        assertEquals(0L, missing.nativeFields(1, 7, true, true)[6])
+        assertEquals(3L, missing.nativeFields(1, 7, true, true)[4])
+    }
+
+    @Test fun onlyAnActiveUnboundCarWithOrCarPlusMapGetsTheExtendedDisplayWait() {
         val state = ClusterMapVideoState()
         val missing = state.observe(idle, allowed = true, bound = false, blocked = false, gatewaySelected = true)
-        val waiting = missing.nativeFields(11, 7, xiaomiDisplay = true)
+        val waiting = missing.nativeFields(11, 7, projectedDisplay = true)
         assertEquals(3L, waiting[4])
         assertEquals(0L, waiting[1])
         assertEquals(0L, missing.nativeFields(11, 7)[4])

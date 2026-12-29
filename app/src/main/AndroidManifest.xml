@@ -101,6 +101,7 @@
         <package android:name="com.netease.cloudmusic" />
         <package android:name="com.luna.music" />
         <package android:name="com.kugou.android" />
+        <package android:name="com.kugou.android.lite" />
         <package android:name="cn.kuwo.player" />
         <package android:name="com.spotify.music" />
         <package android:name="com.apple.android.music" />
@@ -130,6 +131,14 @@
             android:exported="false"
             android:grantUriPermissions="true">
             <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/update_paths" />
+        </provider>
+
+        <provider
+            android:name=".ui.screens.ThemeQrProvider"
+            android:authorities="${applicationId}.themeqr"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/theme_qr_paths" />
         </provider>
 
         <!-- Shizuku binder 接收器（缺它 Shizuku 无法初始化，isReady 恒 false） -->

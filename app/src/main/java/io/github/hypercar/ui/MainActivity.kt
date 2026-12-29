@@ -126,9 +126,22 @@ class MainActivity : ComponentActivity() {
         const val ACTION_SHOW_PROJECTION = "io.github.hypercar.SHOW_PROJECTION"
 
         private val resumedCount = java.util.concurrent.atomic.AtomicInteger(0)
+        private var startedCount = 0
 
         /** True while a MainActivity instance is resumed (foreground). */
         val isResumed: Boolean get() = resumedCount.get() > 0
+    }
+
+    // Track the phone window independently of the projected CarHomeActivity. A permission
+    // dialog or a multi-window focus change can pause an activity that is still visible.
+    override fun onStart() {
+        super.onStart()
+        if (++startedCount == 1) HyperCarRepo.onPhoneUiVisibility(true)
+    }
+
+    override fun onStop() {
+        if (--startedCount == 0 && !isChangingConfigurations) HyperCarRepo.onPhoneUiVisibility(false)
+        super.onStop()
     }
 
     override fun onResume() {
@@ -297,12 +310,20 @@ private enum class AppTab(@androidx.annotation.StringRes val title: Int, val ico
 }
 
 @Composable
+private fun <T> collectSessionSlice(select: (SessionSnapshot) -> T): androidx.compose.runtime.State<T> {
+    // Seed once on entry. Filter frequent pipeline and log updates before they
+    // reach Compose, and resume from the current snapshot with the lifecycle.
+    val snapshots = HyperCarRepo.snapshots
+    val initial = remember(select) { select(snapshots.value) }
+    val changes = remember(select) { snapshots.map { select(it) }.distinctUntilChanged() }
+    return changes.collectAsStateWithLifecycle(initialValue = initial)
+}
+
+@Composable
 private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit, systemPrompt: SystemDiscoverabilityPrompt) {
     val context = LocalContext.current
     LocalConfiguration.current // The activity handles locale changes without recreation.
-    val rawCarLink by remember {
-        HyperCarRepo.snapshots.map { it.link }.distinctUntilChanged()
-    }.collectAsStateWithLifecycle(initialValue = HyperCarRepo.snapshots.value.link)
+    val rawCarLink by collectSessionSlice { it.link }
     val connected = rawCarLink as? LinkState.Connected
     val profileId = connected?.fallbackProfileId
     val nameProfile = remember(profileId, SettingsRevision.value) {
@@ -570,15 +591,9 @@ private data class DiagnosticsSnapshotSlice(
 
 @Composable
 private fun DiagnosticsTab() {
-    val slice by remember {
-        HyperCarRepo.snapshots
-            .map { DiagnosticsSnapshotSlice(it.recentLogs, it.lastLogId, it.logRecording, it.lastExportPath) }
-            .distinctUntilChanged()
-    }.collectAsStateWithLifecycle(
-        initialValue = HyperCarRepo.snapshots.value.let {
-            DiagnosticsSnapshotSlice(it.recentLogs, it.lastLogId, it.logRecording, it.lastExportPath)
-        },
-    )
+    val slice by collectSessionSlice {
+        DiagnosticsSnapshotSlice(it.recentLogs, it.lastLogId, it.logRecording, it.lastExportPath)
+    }
     DiagnosticsScreen(
         logs = slice.recentLogs,
         lastLogId = slice.lastLogId,

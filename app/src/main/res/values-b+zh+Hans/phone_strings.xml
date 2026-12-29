@@ -303,6 +303,7 @@
     <string name="phone_shizuku_request_hint">"点下方按钮会弹出 Shizuku 的授权框；若没弹，请先在 Shizuku 里确认服务已启动。"</string>
     <string name="phone_shizuku_start_hint">"需要先打开 Shizuku 并启动服务（无线调试配对，或 root 启动）。"</string>
     <string name="phone_shizuku_install_hint">"自绘车机 UI 必须先安装 Shizuku，再启动服务并授权 HyperCar。点击安装可前往 GitHub 最新发布页。"</string>
+    <string name="phone_bmw_handoff_address">车机尚未发起 Wi-Fi iAP2。当前使用生成的蓝牙地址，若投屏退出，请启动并授权 Shizuku，或在高级设置填写本机真实蓝牙 MAC 后重连。</string>
     <string name="phone_device_identity_bluetooth_mac">"设备身份（蓝牙 MAC）"</string>
     <string name="phone_automatic">"自动"</string>
     <string name="phone_fallback_identifier">"备用标识为 %1$s"</string>
@@ -383,9 +384,12 @@
     <string name="phone_complete_first">"请先完成：%1$s"</string>
     <string name="phone_screen_ownership_setting">"画面资源联动（实验）"</string>
     <string name="phone_screen_ownership_hint">"取得主屏后建立视频通道，车机收回主屏时释放视频并保留音频，下次连接生效"</string>
-    <string name="phone_audio_format">"音频格式"</string>
-    <string name="phone_prefer_aac">"AAC优先"</string>
-    <string name="phone_audio_format_hint">"自动保留已验证的 PCM；ID9 按能力选择。AAC 优先需车机声明支持，下次连接生效。"</string>
+    <string name="phone_audio_format">"音频格式（下次连接生效）"</string>
+    <string name="phone_prefer_pcm">"PCM 优先"</string>
+    <string name="phone_prefer_aac">"AAC 优先"</string>
+    <string name="phone_audio_format_auto_hint">"根据车机档案和支持的音频格式自动选择。"</string>
+    <string name="phone_audio_format_pcm_hint">"优先使用 PCM。若车机上报的音乐格式中有实时 AAC 而没有 PCM，则自动改用 AAC。"</string>
+    <string name="phone_audio_format_aac_hint">"优先使用车机支持的 AAC。CarWith 会先匹配音源采样率。"</string>
     <string name="phone_separate_navigation_audio_channel">"导航独立声道"</string>
     <string name="phone_navigation_audio_hint">"默认关闭，导航与音乐混音，播报时压低音乐。如开启后出现音乐无声，请关闭此开关。下次连接生效。"</string>
     <string name="phone_just_now">"刚刚"</string>
@@ -438,12 +442,20 @@
     <string name="phone_authorization_refresh_hint">"从安装或授权页面返回后会自动重新检查。"</string>
     <string name="phone_hypercar_calls">"自绘车机通话（实验）"</string>
     <string name="phone_instrument_map">"仪表地图"</string>
+    <string name="phone_cluster_crop">仪表地图取图偏移</string>
+    <string name="phone_cluster_card">首页卡片</string>
+    <string name="phone_cluster_full">全屏地图</string>
+    <string name="phone_cluster_crop_hint">车标偏右就右移取图，偏左就左移。每次调整窗口宽度的 0.5%，立即生效。自绘、CarWith 和 CarLife+ 按布局共用偏移。</string>
+    <string name="phone_cluster_left">左移</string>
+    <string name="phone_cluster_right">右移</string>
+    <string name="phone_cluster_percent">%1$+.1f%%</string>
+    <string name="phone_cluster_reset">复位当前偏移</string>
     <string name="phone_instrument_map_install_shizuku">"请先安装并启动 Shizuku，再授权 HyperCar。"</string>
     <string name="phone_instrument_map_start_shizuku">"请先启动 Shizuku，并在其中授权 HyperCar。"</string>
     <string name="phone_instrument_map_authorize_shizuku">"Shizuku 已启动，请在「已授权应用」中允许 HyperCar。"</string>
     <string name="phone_instrument_map_disconnect">"需启动 Shizuku 并授权 HyperCar。断开车机连接后可修改。"</string>
-    <string name="phone_instrument_map_hint">"需启动 Shizuku 并授权 HyperCar。将高德地图投到支持副屏地图的仪表，下次连接生效。"</string>
-    <string name="phone_system_instrument_map_hint">"需启动 Shizuku 并授权 HyperCar。仅支持有独立高德地图窗口的 CarLife+，下次连接生效。"</string>
+    <string name="phone_instrument_map_hint">"需启动 Shizuku 并授权 HyperCar。车联应用需提供可识别的独立地图窗口，仪表需支持地图显示。下次连接生效。"</string>
+    <string name="phone_system_instrument_map_hint">"需启动 Shizuku 并授权 HyperCar。仅支持提供独立地图窗口的 CarLife+，下次连接生效。"</string>
     <string name="phone_calls_require_shizuku">"请先启动 Shizuku 并授权 HyperCar，才能使用车机通话。"</string>
     <string name="phone_hypercar_calls_hint">"使用车机扬声器和麦克风，需设备支持并授权 Shizuku。自绘界面可在 Android 17 及以上试用微信通话。下次连接生效。"</string>
     <string name="phone_carlife_calls_experimental">"CarLife+ 车机通话（实验）"</string>
@@ -454,6 +466,11 @@
     <string name="phone_open_vehicle_connectivity">"打开手机车联"</string>
     <string name="phone_open_jovi_wireless">"打开 Jovi 无线连接页"</string>
     <string name="phone_jovi_bluetooth_help">"在 Jovi 中选择「百度 CarLife+ Wi-Fi Direct」。如果「开始连接」是灰色，请开启 Wi-Fi，先连接车机蓝牙，确认 Jovi 显示已连接。仅配对可能不够。"</string>
+    <string name="phone_home_retrying">车机已连接，正在重试启动自绘桌面</string>
+    <string name="phone_home_retry_detail">正在等待 Shizuku 服务或重新创建虚拟屏，请保持连接。</string>
+    <string name="phone_home_unavailable">车机已连接，自绘桌面未启动</string>
+    <string name="phone_home_shell_detail">未能连接 Shizuku 服务。请检查服务和 HyperCar 授权，必要时重启 Shizuku，再重新连接车机。</string>
+    <string name="phone_home_display_detail">虚拟屏或桌面启动失败。请重新连接车机，若仍无画面，请在诊断页导出完整日志。</string>
     <string name="phone_jovi_waiting_desktop">"已收到视频，尚未确认 Jovi 车机桌面"</string>
     <string name="phone_jovi_check_desktop">"如果车机仍停在协议提示页，请在手机上打开 Jovi 智能车载，检查首次使用提示和连接状态。"</string>
     <string name="phone_jovi_wireless_instructions">"在 Jovi 智能车载中选择「百度 CarLife+ Wi-Fi Direct」，再点「开始连接」。"</string>
@@ -547,4 +564,7 @@
     <string name="phone_instrument_standard">标准</string>
     <string name="phone_instrument_lyrics">歌词</string>
     <string name="phone_instrument_mixed">混合</string>
+    <string name="phone_corsair_a2dp">蓝牙媒体音频（A2DP）兜底</string>
+    <string name="phone_corsair_a2dp_active">保留蓝牙通话和媒体连接。仍优先等待车机连入 8 秒，未连入时再尝试主动连接。</string>
+    <string name="phone_corsair_a2dp_hint">仅在冒险家投屏无声时尝试。请先连上车机蓝牙媒体并在车机选择蓝牙音源，再重新投屏。开启后音乐和导航改走蓝牙，暂停使用 AirPlay 媒体和导航独立声道，通话设置不变。</string>
 </resources>

@@ -25,7 +25,8 @@ object MusicApps {
     private val CANDIDATES = listOf(
         "com.tencent.qqmusic",      // QQ 音乐
         "com.luna.music",           // 汽水音乐
-        "com.kugou.android",        // 酷狗音乐
+        KUGOU_PACKAGE,             // 酷狗音乐
+        KUGOU_LITE_PACKAGE,        // 酷狗概念版
         "com.netease.cloudmusic",   // 网易云音乐
         "cn.kuwo.player",           // 酷我音乐
         "com.spotify.music",        // Spotify
@@ -37,11 +38,26 @@ object MusicApps {
     )
 
     // Serialize the check and launch with a simultaneous automatic music-card projection.
-    private val launches = CANDIDATES.associateWith { Mutex() }
+    private class Launch {
+        val mutex = Mutex()
+        var unconfirmedAtNs: Long? = null
+    }
+    private val launches = CANDIDATES.associateWith { Launch() }
 
     internal suspend fun <T> withLaunchLock(pkg: String, action: suspend () -> T): T {
-        val lock = launches[pkg] ?: return action()
-        return lock.withLock { action() }
+        val launch = launches[pkg] ?: return action()
+        return launch.mutex.withLock { action() }
+    }
+
+    // Called under the package lock. An admitted start may become visible only after
+    // its caller has timed out or disconnected. Moving an existing task is still safe.
+    internal fun noteUnconfirmedLaunch(pkg: String, nowNs: Long = System.nanoTime()) {
+        launches[pkg]?.unconfirmedAtNs = nowNs
+    }
+
+    internal fun canColdStart(pkg: String, nowNs: Long = System.nanoTime()): Boolean {
+        val started = launches[pkg]?.unconfirmedAtNs ?: return true
+        return nowNs - started !in 0L until 3_000_000_000L
     }
 
     internal fun isKnownPlayer(packageName: String) = packageName in CANDIDATES

@@ -1,9 +1,13 @@
 package io.github.hypercar.carui
 
 import android.content.Context
+import android.content.SharedPreferences
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
@@ -18,6 +22,84 @@ enum class MusicCardMode {
     }
 }
 
+/** The old divider and the new theme use the same fraction of available pane width. */
+internal object DesktopPreferences {
+    private const val LEGACY_IMMERSIVE = "immersive_desktop"
+    private const val STYLE = "desktop_style"
+    private const val ACTIVE = "active_theme_v1"
+    private const val RATIO = "home_music_ratio"
+    private const val REMOVAL = "pending_theme_removal"
+
+    // ThemeLibrary serializes removals. Persist intent before changing the other
+    // preferences file, so a crash on either side of its commit is distinguishable.
+    fun prepareRemoval(p: SharedPreferences, id: String): String {
+        val token = "$id:${java.util.UUID.randomUUID()}"
+        check(p.edit().putString(REMOVAL, token).commit())
+        return token
+    }
+
+    fun finishRemoval(p: SharedPreferences, selectedId: String?, token: String): Boolean {
+        // An older completion must not consume the recovery marker for a reinstall.
+        if (p.getString(REMOVAL, null) != token) return false
+        val reset = token.substringBefore(':') == selectedId
+        val edit = p.edit().remove(REMOVAL)
+        if (reset) edit.remove(LEGACY_IMMERSIVE).putString(STYLE, DesktopStyle.LIQUID.id).remove(ACTIVE)
+        edit.apply()
+        return reset
+    }
+
+    fun ratio(p: SharedPreferences) = runCatching { p.getFloat(RATIO, Float.NaN) }.getOrNull()
+        ?.takeIf { it > 0f && it < 1f }
+
+    fun saveRatio(p: SharedPreferences, ratio: Float?) {
+        val edit = p.edit()
+        if (ratio == null) edit.remove(RATIO) else {
+            // A first drag on Browser/Yadea is not evidence of a pre-theme install.
+            if (!p.contains(STYLE) && !p.contains(ACTIVE) && !p.contains(LEGACY_IMMERSIVE)) {
+                edit.putString(STYLE, DesktopStyle.LIQUID.id)
+            }
+            edit.putFloat(RATIO, ratio)
+        }
+        edit.apply()
+    }
+
+    fun load(p: SharedPreferences, committedRemoval: () -> String? = { null }, readSplit: () -> ByteArray): DesktopSelection {
+        val photo = p.getString("desktop_photo", null)
+        val hasSwitch = p.contains(LEGACY_IMMERSIVE)
+        // A theme with no widgets may still carry its own wallpaper and colours.
+        // Even a theme from an unsupported format must keep its original bytes.
+        val selected = p.contains(ACTIVE) || p.contains(STYLE)
+        val pack = runCatching { p.getString(ACTIVE, null)?.let { ThemeFormat.parse(it.toByteArray()) } }.getOrNull()
+        p.getString(REMOVAL, null)?.let { pending ->
+            // Only startup can discard an uncommitted intent. Avoid loading the
+            // download preferences on normal starts or for a different selection.
+            val removed = pack?.id?.takeIf { it == pending.substringBefore(':') && committedRemoval() == pending }
+            if (finishRemoval(p, removed, pending)) return DesktopSelection(photo = photo)
+        }
+        if (!selected) {
+            // Builds predating the layout switch could only save a divider width.
+            val classic = if (hasSwitch) !p.getBoolean(LEGACY_IMMERSIVE, true) else ratio(p) != null
+            if (classic) {
+                val theme = InstalledTheme.bundled(readSplit())
+                require(theme.pack.id == "classic_split" && theme.pack.classicSplit)
+                save(p, theme.pack.style, theme.json)
+                return DesktopSelection(theme.pack.style, theme.pack, photo)
+            }
+            // Remember an explicit immersive choice even if an older divider is
+            // still present. The next start must not infer classic from it.
+            if (hasSwitch) save(p, DesktopStyle.LIQUID, null)
+            return DesktopSelection(photo = photo)
+        }
+        if (hasSwitch) p.edit().remove(LEGACY_IMMERSIVE).apply()
+        return DesktopSelection(pack?.style ?: DesktopStyle.fromId(p.getString(STYLE, null)), pack, photo)
+    }
+
+    fun save(p: SharedPreferences, style: DesktopStyle, json: String?) {
+        // Explicit selection or reset also supersedes any deferred upgrade.
+        p.edit().remove(LEGACY_IMMERSIVE).putString(STYLE, style.id).putString(ACTIVE, json).apply()
+    }
+}
+
 /**
  * 车机 UI 自己的偏好（与手机 App 的 SettingsStore 分开，避免车机设置污染手机侧）。
  */
@@ -25,7 +107,7 @@ object CarUiSettings {
     private const val PREFS = "car_ui_settings"
     private const val VIDEO_AUDIO = "restricted_video_audio_v1"
 
-    private var prefs: android.content.SharedPreferences? = null
+    private var prefs: SharedPreferences? = null
 
     var defaultMap: MapProvider by mutableStateOf(MapProvider.AMAP)
         private set
@@ -46,11 +128,17 @@ object CarUiSettings {
         private set
     var themeMode: CarThemeMode by mutableStateOf(CarThemeMode.AUTO)
         private set
+    internal var nextDesktop by mutableStateOf(DesktopSelection())
+        private set
+    internal val desktopStyle get() = nextDesktop.style
+    internal val desktopPack get() = nextDesktop.pack
     private val _themeModeFlow = MutableStateFlow(CarThemeMode.AUTO)
     internal val themeModeFlow = _themeModeFlow.asStateFlow()
     internal var drivingMode: CarDrivingMode by mutableStateOf(CarDrivingMode.AUTO)
         private set
     var wallpaper: CarWallpaper by mutableStateOf(CarWallpaper.GUANGYING)
+        private set
+    var navigationMusicCard by mutableStateOf(true)
         private set
     var musicCardMode: MusicCardMode by mutableStateOf(MusicCardMode.INFO)
         private set
@@ -58,11 +146,23 @@ object CarUiSettings {
     var musicCardProjectionPackage: String by mutableStateOf("")
         private set
 
-    fun init(context: Context) {
+    @Synchronized fun init(context: Context) {
         if (prefs != null) return
         val p = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         prefs = p
-        homeMusicRatio = p.getFloat("home_music_ratio", Float.NaN).takeIf { it.isFinite() }
+        homeMusicRatio = DesktopPreferences.ratio(p)
+        nextDesktop = runCatching {
+            DesktopPreferences.load(p, { ThemeLibrary.committedRemoval(context) }) {
+                context.assets.open("desktops/classic_split.json").use { it.readThemeBytes(ThemeFormat.MAX_PACK) }
+            }
+        }.getOrElse {
+            android.util.Log.w("HyperCar", "Classic desktop migration deferred", it)
+            DesktopSelection(photo = p.getString("desktop_photo", null))
+        }
+        ThemeLibrary.load(context.applicationContext)
+        DesktopAlbum.load(context.applicationContext)
+        ThemeWeather.init(context.applicationContext)
+        navigationMusicCard = p.getBoolean("navigation_music_card", true)
         defaultMap = MapApps.fromId(p.getString("default_map", MapProvider.AMAP.id))
         savedMap = defaultMap
         defaultMusicPackage = p.getString("default_music", "").orEmpty()
@@ -86,11 +186,9 @@ object CarUiSettings {
     internal var homeMusicRatio by mutableStateOf<Float?>(null)
         private set
 
-    internal fun updateHomeMusicRatio(ratio: Float?) {
+    @Synchronized internal fun updateHomeMusicRatio(ratio: Float?) {
+        prefs?.let { DesktopPreferences.saveRatio(it, ratio) }
         homeMusicRatio = ratio
-        prefs?.edit()?.apply {
-            if (ratio == null) remove("home_music_ratio") else putFloat("home_music_ratio", ratio)
-        }?.apply()
     }
 
     internal fun mapButtonPosition(): MapButtonPosition? {
@@ -101,6 +199,22 @@ object CarUiSettings {
 
     internal fun saveMapButtonPosition(position: MapButtonPosition) {
         prefs?.edit()?.putFloat("map_buttons_x", position.x)?.putFloat("map_buttons_y", position.y)?.apply()
+    }
+
+    fun updateNavigationMusicCard(enabled: Boolean) {
+        navigationMusicCard = enabled
+        prefs?.edit()?.putBoolean("navigation_music_card", enabled)?.apply()
+    }
+
+    internal fun navigationMusicPosition(): MapButtonPosition? {
+        val p = prefs ?: return null
+        val x = p.getFloat("navigation_music_x", Float.NaN)
+        val y = p.getFloat("navigation_music_y", Float.NaN)
+        return if (x.isFinite() && y.isFinite()) MapButtonPosition(x, y) else null
+    }
+
+    internal fun saveNavigationMusicPosition(position: MapButtonPosition) {
+        prefs?.edit()?.putFloat("navigation_music_x", position.x)?.putFloat("navigation_music_y", position.y)?.apply()
     }
 
     @Synchronized fun updateDefaultMap(provider: MapProvider, fromPhone: Boolean = false) {
@@ -119,6 +233,7 @@ object CarUiSettings {
         MapApps.resetLaunchSession()
         io.github.hypercar.navigation.AmapNavigation.clear()
         io.github.hypercar.navigation.GoogleNavigation.clear()
+        io.github.hypercar.navigation.BaiduNavigation.clear()
     }
 
     fun updateDefaultMusicPackage(packageName: String) {
@@ -155,6 +270,44 @@ object CarUiSettings {
         if (recentProjectionPackage == packageName || !ProjectionApps.canUseRecentShortcut(packageName, dockMusicPackage)) return
         recentProjectionPackage = packageName
         prefs?.edit()?.putString("recent_projection_package", packageName)?.apply()
+    }
+
+    internal fun prepareThemeRemoval(id: String): String {
+        val store = synchronized(this) { checkNotNull(prefs) }
+        return DesktopPreferences.prepareRemoval(store, id)
+    }
+
+    @Synchronized internal fun finishThemeRemoval(token: String) {
+        if (DesktopPreferences.finishRemoval(checkNotNull(prefs), desktopPack?.id, token)) {
+            nextDesktop = DesktopSelection(photo = nextDesktop.photo)
+        }
+    }
+
+    @Synchronized internal fun updateDesktopStyle(style: DesktopStyle) {
+        prefs?.let { DesktopPreferences.save(it, style, null) }
+        nextDesktop = DesktopSelection(style, photo = nextDesktop.photo)
+    }
+
+    @Synchronized internal fun applyTheme(theme: InstalledTheme): Boolean {
+        // A car-side button may still be visible for a frame after removal on the phone.
+        if (ThemeLibrary.shelf.value.installed[theme.pack.id] !== theme) return false
+        prefs?.let { DesktopPreferences.save(it, theme.pack.style, theme.json) }
+        nextDesktop = DesktopSelection(theme.pack.style, theme.pack, nextDesktop.photo)
+        return true
+    }
+
+    // Called under the wallpaper writer mutex on IO. Publish only after durable storage,
+    // and merge with the latest theme selected while the image was being decoded.
+    internal suspend fun updateDesktopPhoto(name: String?) {
+        val store = checkNotNull(prefs)
+        if (!store.edit().putString("desktop_photo", name).commit()) {
+            // SharedPreferences also changes its in-memory map on a failed commit.
+            store.edit().putString("desktop_photo", nextDesktop.photo).apply()
+            error("Could not save desktop photo")
+        }
+        withContext(NonCancellable + Dispatchers.Main.immediate) {
+            synchronized(this@CarUiSettings) { nextDesktop = nextDesktop.copy(photo = name) }
+        }
     }
 
     fun updateWallpaper(wallpaper: CarWallpaper) {

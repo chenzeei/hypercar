@@ -1,5 +1,6 @@
 package io.github.hypercar.core
 
+import io.github.hypercar.carui.MapProvider
 import io.github.hypercar.navigation.CarWithClusterRoute
 import io.github.hypercar.navigation.ClusterNavigationRoute
 import io.github.hypercar.navigation.NavigationCue
@@ -13,32 +14,40 @@ internal class ClusterMapVideoState {
     ) {
         val ready: Boolean get() = packedStatus and 1L != 0L
 
+        // A CarWith turn may still refer to AMap after the visible window switches
+        // to another app. Keep stream and write guards, but discard both crop hints and text.
+        fun forCarWithWindow(contentWindow: Boolean): Observation =
+            if (contentWindow && (routeActive || cue != null)) copy(routeActive = false, cue = null) else this
+
         // The active bit keeps an existing allocation alive. Only the ready bit can
         // admit a sample, SETUP or write. Never expose a stale card during recovery.
-        fun nativeFields(card: Long, permissionRevision: Long?, xiaomiDisplay: Boolean = false): LongArray {
+        fun nativeFields(card: Long, permissionRevision: Long?, projectedDisplay: Boolean = false,
+                         contentWindow: Boolean = false): LongArray {
             // Match MapRecovery in cluster_screen.rs. A new grant can precede
             // the observer's next check. It never authorizes a write on its own.
             val recovery = when {
-                // Only a still-enabled Xiaomi session can wait for its own projected display.
-                waitingForDisplay && xiaomiDisplay -> 3L
+                // A bound CarWith or Car+ session may lose its display while switching windows.
+                waitingForDisplay && projectedDisplay -> 3L
                 !recoveringService -> 0L
                 permissionRevision != null -> 2L
                 else -> 1L
             }
             return longArrayOf(packedStatus, if (ready) card else 0L, revision, sceneRevision, recovery,
-                permissionRevision ?: 0L)
+                permissionRevision ?: 0L, if (ready && card > 0 && contentWindow) 1L else 0L)
         }
     }
 
     private data class Scene(val routeRound: Long, val hasGuidance: Boolean)
 
-    class Routes(val owner: Long?, val auto: Boolean = false) {
+    class Routes(val owner: Long?, val provider: MapProvider?) {
         val self = ClusterNavigationRoute()
         val carWith = CarWithClusterRoute()
         val autoRoute = CarWithClusterRoute()
+        val baidu = CarWithClusterRoute()
+        val imageOnly = ClusterNavigationRoute.Status(0L, false, null)
     }
 
-    private var routes = Routes(null)
+    private var routes = Routes(null, null)
     private var guidance: ClusterNavigationRoute.Status? = null
     private var revision = 0L
     private var scene: Scene? = null
@@ -46,9 +55,9 @@ internal class ClusterMapVideoState {
 
     // A disconnect can lose the route end entirely. Keep continuity through page changes
     // and brief gaps in guidance only within the same projection. Never reuse frame revisions.
-    fun routesFor(owner: Long?, auto: Boolean = false): Routes {
-        if (routes.owner != owner || routes.auto != auto) {
-            routes = Routes(owner, auto)
+    fun routesFor(owner: Long?, provider: MapProvider? = MapProvider.AMAP): Routes {
+        if (routes.owner != owner || routes.provider != provider) {
+            routes = Routes(owner, provider)
             guidance = null
             scene = null
             revision++

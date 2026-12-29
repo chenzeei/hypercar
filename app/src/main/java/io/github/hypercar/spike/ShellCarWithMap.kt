@@ -2,19 +2,25 @@ package io.github.hypercar.spike
 
 import android.content.Context
 import android.os.IBinder
+import android.os.SystemClock
 import io.github.hypercar.core.CarWithMapIdentity
 import io.github.hypercar.session.CarWithSourceProvider
 import io.github.hypercar.session.StartupRequirements
 import io.github.hypercar.carui.InstrumentMapWindow
+import io.github.hypercar.carui.MapProvider
 import io.github.hypercar.carui.forDisplayLines
+import io.github.hypercar.carui.instrumentMapFocus
 import io.github.hypercar.carui.instrumentMapWindow
+import io.github.hypercar.carui.ucarWindowHeader
 import io.github.hypercar.carui.visibleInstrumentMapWindow
 import io.github.hypercar.carui.visibleInstrumentMapWindows
+import io.github.hypercar.carui.visibleMapSurface
 
 internal fun carWithMapIdentity(id: Int, info: Any, carPlus: Boolean = false,
-    diagnostic: MutableList<String>? = null): CarWithMapIdentity? {
+    diagnostic: MutableList<String>? = null, requirePowered: Boolean = false): CarWithMapIdentity? {
     fun field(name: String) = info.javaClass.getField(name).get(info)?.toString()
     if (id <= 0) return null
+    if (requirePowered && field("state")?.toIntOrNull() == android.view.Display.STATE_OFF) return null
     val owner = field("ownerPackageName").orEmpty()
     val uid = field("ownerUid")
     if (diagnostic != null && diagnostic.size < 6) {
@@ -34,14 +40,273 @@ internal fun carWithMapIdentity(id: Int, info: Any, carPlus: Boolean = false,
         diagnostic.add("$id/$role/$uidClass/t${field("type")}/${field("logicalWidth")}x${field("logicalHeight")}")
     }
     if (owner.isEmpty() && !carPlus) return null
-    return CarWithMapIdentity.parse(arrayOf(id.toString(), field("uniqueId") ?: return null,
+    val display = CarWithMapIdentity.parse(arrayOf(id.toString(), field("uniqueId") ?: return null,
         field("name") ?: return null, uid ?: return null, owner,
-        field("type") ?: return null, field("logicalWidth") ?: return null, field("logicalHeight") ?: return null), carPlus)
+        field("type") ?: return null, field("logicalWidth") ?: return null, field("logicalHeight") ?: return null), carPlus) ?: return null
+    if (!carPlus || !display.carPlusOwner) return display
+    val dpi = runCatching { field("logicalDensityDpi")?.toIntOrNull() }.getOrNull()?.takeIf { it in 72..960 }
+    return if (dpi != null) display.copy(carPlusDpi = dpi) else display
 }
 
 private val windowOwner = Regex("""^\s*mOwnerUid=(\d+)\b.*?\s+package=([\w.]+)(?:\s|$)""")
 private val windowDisplayId = Regex("""^\s*mDisplayId=(\d+)\b""")
 private val windowIdentity = Regex("""^\s*Window #\d+ Window\{([0-9a-fA-F]+) u(\d+) """)
+private val activityClass = Regex("""(?:[\w$]+)?(?:\.[\w$]+)+""")
+
+private const val BAIDU_MINI = "com.baidu.hicar.minimap.MiniMapActivity"
+private const val BAIDU_TASK = "com.baidu.BaiduMap/com.baidu.hicar."
+private val mapSurfaceId = Regex("""(?:#(\d{1,20}))?\)/@0x([0-9a-fA-F]{1,16})\s*$""")
+private val densityDpi = Regex("""\b(\d{1,5})dpi\b""")
+
+private fun retiredMapLayer(line: String) =
+    "mAnimatingExit=true" in line || "mDestroying=true" in line || "mRemoveOnExit=true" in line ||
+        "mActivityRecord.visibleRequested=false" in line || "mLastHidden=true" in line ||
+        "Surface: shown=false" in line || "mDrawState=" in line && "mDrawState=HAS_DRAWN" !in line
+
+// A resize can replace the drawing surface without replacing the activity or
+// window. Never carry a sample over that boundary. Exclude volatile layout seqs.
+private fun mapSurfaceKey(fields: List<String>, uid: Int, mini: Boolean): String? {
+    var surface: String? = null
+    var dpi: String? = null
+    var drawn = false
+    for (raw in fields) {
+        val line = raw.trimStart()
+        if (retiredMapLayer(line)) return null
+        when {
+            line.startsWith("mSurfaceController=") || line.startsWith("mSurface=") -> {
+                if (!line.substringAfter('=').startsWith("Surface(")) return null
+                val match = mapSurfaceId.find(line)?.groupValues ?: return null
+                if (match[2].all { it == '0' }) return null
+                val key = match[1].ifEmpty { "0" } + "." + match[2]
+                if (surface != null && surface != key) return null
+                surface = key
+            }
+            line.startsWith("mFullConfiguration=") -> dpi = densityDpi.find(line)?.groupValues?.get(1) ?: return null
+            "mDrawState=" in line -> drawn = true
+        }
+    }
+    if (!drawn || dpi == null) return null
+    val role = if (mini) "m" else "c"
+    return surface?.let { "$role.$uid.$dpi.$it" }
+}
+
+internal fun projectedWindowFocus(source: CarWithMapIdentity, displays: List<String>) = when {
+    source.dedicatedMiniMap -> "away"
+    source.mapProvider?.let { instrumentMapWindow(displays.asSequence(), source.id, it) }?.token == source.windowToken -> "focused"
+    else -> "unknown"
+}
+
+private val otherTasks = MapProvider.entries.filter { it != MapProvider.AMAP && it != MapProvider.BAIDU }
+    .map { it.packageName + "/" + it.mapActivity }
+private fun otherMapTask(line: String) = BAIDU_TASK in line || ('/' in line && otherTasks.any { it in line })
+private fun mapTask(line: String) = "com.autonavi.minimap/com.autonavi.map.activity.UcarMapActivity" in line || otherMapTask(line)
+
+internal data class ProjectedWindows(val displays: List<String>, val windows: List<String>)
+
+private fun String.isWindowHeader(): Boolean {
+    val start = indexOfFirst { !it.isWhitespace() }
+    return start >= 0 && startsWith("Window #", start)
+}
+
+// The common case has just one map in the complete snapshot. The caller still
+// reads its DisplayInfo and verifies ownership after checking the window. Any
+// competition (including a handset map) requires the full display arbitration.
+internal fun amapWriteCandidates(source: CarWithMapIdentity, dump: ProjectedWindows,
+    enumerate: () -> List<CarWithMapIdentity>): List<CarWithMapIdentity> {
+    var maps = 0
+    for ((index, line) in dump.windows.withIndex()) {
+        if (!line.isWindowHeader()) continue
+        if (" com.autonavi.minimap/" in line || " com.baidu.BaiduMap/" in line || otherMapTask(line)) {
+            maps++
+            if (maps > 1) return enumerate()
+        } else if ('/' in line && " ${source.ownerPackage}/" !in line) {
+            // Ignore unrelated handset apps only when this record proves display 0.
+            // A missing, ambiguous or secondary ID still needs full arbitration.
+            var handset = false
+            for (i in index + 1 until dump.windows.size) {
+                val field = dump.windows[i]
+                if (field.isWindowHeader()) break
+                if ("mDisplayId=" !in field) continue
+                if (handset || windowDisplayId.find(field)?.groupValues?.get(1) != "0") return enumerate()
+                handset = true
+            }
+            if (!handset) return enumerate()
+        }
+    }
+    if (maps == 0) return emptyList()
+    var focused = false
+    for (line in dump.displays) {
+        if ("mTopFullscreenOpaqueWindowState=" in line && mapTask(line) &&
+            "Window{${source.amapWindowToken} " !in line) return enumerate()
+        if ("mCurrentFocus=" !in line || "com.autonavi.minimap/" !in line && !otherMapTask(line)) continue
+        if (focused || line.indexOf("mCurrentFocus=") != line.lastIndexOf("mCurrentFocus=")) return enumerate()
+        focused = true
+    }
+    if (focused && instrumentMapWindow(dump.displays.asSequence(), source.id)?.token != source.amapWindowToken)
+        return enumerate()
+    return listOf(source.displayOnly())
+}
+
+// Focus alone may still refer to the old card. Require a unique visible UCar
+// window and reject a competing focused map in the other half of the dump.
+internal fun matchesVisibleAmap(source: CarWithMapIdentity, candidates: List<CarWithMapIdentity>,
+    dump: ProjectedWindows): Boolean {
+    if (!source.xiaomiAmap || source.amapWindowToken == null) return false
+    // The observer already resolved the package UID. Check the current window
+    // owner against that value without another PackageManager IPC per sample.
+    val uid = source.surfaceKey?.substringAfter('.')?.substringBefore('.')?.toIntOrNull()
+    val (display, _) = visibleProjectedMap(candidates, dump.displays, dump.windows, writing = true) { pkg ->
+        uid.takeIf { pkg == MapProvider.AMAP.packageName }
+    } ?: return false
+    return display == source
+}
+
+// On HyperOS "visible-apps" includes the display section followed by visible
+// app windows. Keep the independent top-window evidence for switching races.
+internal fun projectedWindows(inTime: () -> Boolean = { true },
+    query: (String) -> List<String>?): ProjectedWindows? {
+    fun section(name: String) = if (!inTime()) null else query(name)?.takeIf { result ->
+        inTime() && result.none { "DUMP TIMEOUT" in it }
+    }
+    val lines = section("visible-apps") ?: return null
+    val boundary = lines.indexOfFirst { it.isWindowHeader() }
+    if (boundary > 0 && lines.first().startsWith("WINDOW MANAGER DISPLAY CONTENTS")) {
+        // Keep complete lines (including Xiaomi's joined display headers).
+        val displays = lines.subList(0, boundary).filter {
+            "Display: mDisplayId=" in it || "mCurrentFocus=" in it || "mImeWindow=" in it ||
+                "type=ime" in it || "mTopFullscreenOpaqueWindowState=" in it
+        }
+        // A partial dump may already contain a complete old card but omit
+        // the competing fullscreen window. Require the end of the window list.
+        val end = lines.indexOfLast { it.trimStart().startsWith("mGlobalConfiguration=") }
+        if (end <= boundary || displays.none { "Display: mDisplayId=" in it } ||
+            displays.none { "mCurrentFocus=" in it }) return null
+        return ProjectedWindows(displays, lines.subList(boundary, end))
+    }
+    // Some releases only include windows. Read both original sections afresh.
+    val displays = section("displays") ?: return null
+    val windows = section("windows") ?: return null
+    return ProjectedWindows(displays, windows)
+}
+
+internal fun xiaomiMapDisplay(candidates: List<CarWithMapIdentity>, displays: List<String>,
+    details: () -> List<String>, layerUid: (String) -> Int?): CarWithMapIdentity? {
+    if (displays.any { "DUMP TIMEOUT" in it }) return null
+    return visibleProjectedMap(candidates, displays, details(), layerUid = layerUid)?.first
+}
+
+/** A navigation task can move to a different display without changing its token.
+ * A dedicated mini-map identifies the role. Shared displays also need proof of
+ * a map activity, since a launcher and an app may both be on at the same size. */
+internal fun visibleProjectedMap(candidates: List<CarWithMapIdentity>, displays: List<String>,
+    windows: List<String>, writing: Boolean = false, layerUid: (String) -> Int?): Pair<CarWithMapIdentity, InstrumentMapWindow>? {
+    if (windows.any { "DUMP TIMEOUT" in it }) return null
+    val hosts = candidates.filter { it.type == 5 && it.id > 0 && (it.ownerPackage == CarWithSourceProvider.Xiaomi.packageName ||
+        it.ownerPackage in StartupRequirements.SYSTEM_MAP_PACKAGES) }
+    if (hosts.isEmpty()) return null
+    val headers = windows.indices.filter { windows[it].isWindowHeader() }
+    val occupied = mutableSetOf<Int>()
+    var selected: Pair<CarWithMapIdentity, InstrumentMapWindow>? = null
+    for ((index, start) in headers.withIndex()) {
+        val header = windows[start].trimEnd()
+        val match = windowIdentity.find(header) ?: continue
+        val component = header.substring(match.range.last + 1).removeSuffix("}:")
+        if ('/' !in component) continue
+        val pkg = component.substringBefore('/')
+        val activity = component.substringAfter('/')
+        val provider = MapProvider.entries.firstOrNull { it.packageName == pkg }
+        val fields = windows.subList(start + 1, headers.getOrElse(index + 1) { windows.size })
+        val id = fields.firstNotNullOfOrNull { windowDisplayId.find(it)?.groupValues?.get(1)?.toIntOrNull() }
+            ?: if (provider != null) return null else continue
+        val host = hosts.singleOrNull { it.id == id } ?: continue
+        val xiaomi = host.ownerPackage == CarWithSourceProvider.Xiaomi.packageName
+        if (provider == null && !host.dedicatedMiniMap) {
+            // A separate launcher display is normal. A second visible app on
+            // the selected map display makes a transition ambiguous.
+            if (visibleMapSurface(fields)) occupied.add(id)
+            continue
+        }
+        if (!visibleMapSurface(fields)) {
+            if (fields.any { it.trim() == "isVisible=false" || it.trim() == "isOnScreen=false" }) continue
+            return null
+        }
+        // Reject ambiguity while a task is moving between displays.
+        if (selected != null) return null
+        val title = header.substringAfter("Window #").substringAfter(' ').removeSuffix(":")
+        val focus = instrumentMapFocus(displays.asSequence(), id) ?: return null
+        val foreignFocus = focus != "mCurrentFocus=null" && focus != "mCurrentFocus=$title"
+        if (foreignFocus && (provider != MapProvider.AMAP || mapTask(focus))) return null
+        var onTop = false
+        for (candidate in hosts) {
+            var conflict = false
+            val complete = forDisplayLines(displays.asSequence(), candidate.id) { raw ->
+                val line = raw.trim()
+                val top = line.startsWith("mTopFullscreenOpaqueWindowState=Window{")
+                if (candidate.id == id) {
+                    if (top) {
+                        if (line.substringAfter('=') == title) onTop = true else conflict = true
+                    }
+                } else if (top || line.startsWith("mCurrentFocus=")) {
+                    // Focus can lag discovery. Do not publish a frame while a
+                    // second display reports a competing map in the write proof.
+                    if (top || writing) {
+                        if (mapTask(line) || " $pkg/" in line) conflict = true
+                    } else if (provider != MapProvider.AMAP && otherMapTask(line)) conflict = true
+                }
+            }
+            if (!complete || conflict) return null
+        }
+        if (writing && foreignFocus && !onTop) return null
+        if (provider == MapProvider.AMAP) {
+            // The outer loop already checks each record's visibility and rejects
+            // a second visible map. Do not rescan the dump for the same header.
+            val visible = ucarWindowHeader(header) ?: return null
+            if (visible.userId != host.ownerUid / 100_000 || fields.any(::retiredMapLayer)) return null
+            // Some system CarLife+ builds omit Surface details. Preserve the
+            // token-only path there, but bind a reported surface across resize.
+            val owners = fields.filter { it.trimStart().startsWith("mOwnerUid") }
+            val owner = owners.singleOrNull()?.let { windowOwner.find(it)?.groupValues }
+            if (owners.isNotEmpty() && owner == null) return null
+            if (owner != null && owner[2] != pkg) return null
+            val key = if (owner != null) {
+                val uid = layerUid(pkg) ?: return null
+                if (uid < 10000 || uid == host.ownerUid || uid / 100_000 != visible.userId ||
+                    uid != owner[1].toIntOrNull()) return null
+                mapSurfaceKey(fields, uid, false)
+            } else null
+            // Token-only compatibility is for builds omitting both surface
+            // fields. A reported but invalid surface must never become legacy.
+            if (key == null && (xiaomi || fields.any {
+                val line = it.trimStart()
+                line.startsWith("mSurfaceController") || line == "mSurface" ||
+                    line.startsWith("mSurface=") || line.startsWith("mSurface ")
+            })) return null
+            selected = (if (xiaomi) host.copy(amapWindowToken = visible.token, surfaceKey = key)
+                else host.copy(windowToken = visible.token,
+                surfaceKey = key, layerPackage = pkg.takeIf { key != null })) to visible
+            continue
+        }
+        val legacyBaidu = xiaomi && provider == MapProvider.BAIDU
+        val mini = legacyBaidu && activity == BAIDU_MINI && host.dedicatedMiniMap
+        val eligible = if (legacyBaidu) host.verifiedXiaomiHost() else host.acceptsLayer(pkg)
+        if (!eligible) return null
+        if (provider != null && activity != provider.mapActivity && !mini) return null
+        if (provider == null && !activityClass.matches(activity)) return null
+        val uid = layerUid(pkg) ?: return null
+        if (uid < 10000 || uid == host.ownerUid ||
+            host.ownerUid / 100_000 != uid / 100_000) return null
+        val identity = match.groupValues
+        val user = identity[2].toIntOrNull() ?: return null
+        val owner = fields.firstNotNullOfOrNull { windowOwner.find(it)?.groupValues } ?: return null
+        if (user != uid / 100_000 || owner[1].toIntOrNull() != uid || owner[2] != pkg) return null
+        val window = InstrumentMapWindow(identity[1], user)
+        if (title != "Window{${window.token} u$user $pkg/$activity}" || !header.endsWith(":")) return null
+        val surface = mapSurfaceKey(fields, uid, mini) ?: return null
+        selected = host.copy(windowToken = window.token, surfaceKey = surface,
+            layerPackage = pkg.takeUnless { legacyBaidu }) to window
+    }
+    return selected?.takeUnless { it.first.id in occupied }
+}
 
 // A system virtual display alone is not proof of Car+ ownership. Require a window
 // attributed by WindowManager to the installed Car+ UID on this very display.
@@ -136,19 +401,26 @@ private fun systemMapWindow(candidates: List<CarWithMapIdentity>, displays: List
 
 /** One immutable window dump distinguishes a cached card from the active full map. */
 internal fun activeCarWithMapDisplay(candidates: List<CarWithMapIdentity>, windows: List<String>,
+    layerUid: (String) -> Int? = { null },
     visibleWindows: () -> List<String> = { emptyList() }): CarWithMapIdentity? {
     if (candidates.any { it.ownerPackage in StartupRequirements.SYSTEM_MAP_PACKAGES }) {
-        return systemMapWindow(candidates, windows, visibleWindows())?.first
+        return visibleProjectedMap(candidates, windows, visibleWindows(), layerUid = layerUid)?.first
     }
-    val focused = candidates.filter { source ->
-        instrumentMapWindow(windows.asSequence(), source.id)?.userId == source.ownerUid / 100_000
+    return activeAmapWindow(candidates, windows, visibleWindows)?.first
+}
+
+private fun activeAmapWindow(candidates: List<CarWithMapIdentity>, windows: List<String>,
+    visibleWindows: () -> List<String>): Pair<CarWithMapIdentity, InstrumentMapWindow>? {
+    val focused = candidates.mapNotNull { source ->
+        instrumentMapWindow(windows.asSequence(), source.id)?.takeIf { it.userId == source.ownerUid / 100_000 }
+            ?.let { source to it }
     }
     if (focused.isNotEmpty()) return focused.singleOrNull()
     val details by lazy(visibleWindows)
-    return candidates.filter { source ->
+    return candidates.mapNotNull { source ->
         instrumentMapWindow(windows.asSequence(), source.id) {
             visibleInstrumentMapWindow(details, source.id)
-        }?.userId == source.ownerUid / 100_000
+        }?.takeIf { it.userId == source.ownerUid / 100_000 }?.let { source to it }
     }.singleOrNull()
 }
 
@@ -182,10 +454,10 @@ internal object ShellCarWithMap {
     }
 
     private fun read(api: Class<*>, service: Any, id: Int, carPlus: Boolean = false,
-        diagnostic: MutableList<String>? = null): CarWithMapIdentity? {
+        diagnostic: MutableList<String>? = null, requirePowered: Boolean = false): CarWithMapIdentity? {
         if (id <= 0) return null
         val info = api.getMethod("getDisplayInfo", Int::class.javaPrimitiveType).invoke(service, id) ?: return null
-        return carWithMapIdentity(id, info, carPlus, diagnostic)
+        return carWithMapIdentity(id, info, carPlus, diagnostic, requirePowered)
     }
 
     private fun dedicatedOwner(context: Context, source: CarWithMapIdentity): Boolean {
@@ -194,12 +466,13 @@ internal object ShellCarWithMap {
             pm.getPackagesForUid(source.ownerUid)?.singleOrNull() == source.ownerPackage
     }
 
-    private fun candidates(api: Class<*>, service: Any, owner: String, diagnostic: MutableList<String>? = null): List<CarWithMapIdentity> {
+    private fun candidates(api: Class<*>, service: Any, owner: String, diagnostic: MutableList<String>? = null,
+                           mapOnly: Boolean = true): List<CarWithMapIdentity> {
         val carPlus = owner == CarWithSourceProvider.Oppo.packageName
         // Android 13+ added includeDisabled; older releases expose the no-argument method.
         val ids = try { api.getMethod("getDisplayIds", Boolean::class.javaPrimitiveType).invoke(service, false) }
             catch (_: NoSuchMethodException) { api.getMethod("getDisplayIds").invoke(service) } as IntArray
-        return ids.asSequence().mapNotNull { read(api, service, it, carPlus, diagnostic) }
+        return ids.asSequence().mapNotNull { read(api, service, it, carPlus, diagnostic, requirePowered = mapOnly && !carPlus) }
             .filter { it.ownerPackage == owner || carPlus && it.carPlusOwner }.toList()
     }
 
@@ -228,15 +501,98 @@ internal object ShellCarWithMap {
         return selected
     }
 
-    fun currentSystemWindow(context: Context, source: CarWithMapIdentity, displays: List<String>,
+    private fun layerUid(context: Context, pkg: String): Int? {
+        val pm = context.packageManager
+        val uid = try { pm.getApplicationInfo(pkg, 0).uid }
+            catch (_: android.content.pm.PackageManager.NameNotFoundException) { return null }
+        return uid.takeIf { pm.getPackagesForUid(uid)?.singleOrNull() == pkg }
+    }
+
+    fun currentContentWindow(context: Context, source: CarWithMapIdentity, writing: Boolean = false,
         onWindowLost: () -> Unit): InstrumentMapWindow? {
+        if (!source.contentWindow && !source.systemMapWindow) return null
+        // The compatibility queries share one deadline. Missing a sample must
+        // not turn a delayed answer into a window-loss notification.
+        val deadline = SystemClock.elapsedRealtime() + if (writing) 240L else 120L
+        fun inTime() = SystemClock.elapsedRealtime() < deadline
+        val dump = if (source.systemMapWindow) {
+            // ROMs without visible-apps must still prove both halves of this snapshot.
+            val displays = systemWindowDump("displays", deadline) ?: return null
+            if (!inTime()) return null
+            ProjectedWindows(displays, systemWindowDump("windows", deadline) ?: return null)
+        } else projectedWindows(::inTime) { ShellInstrumentMap.binderWindowDump(it, deadline) } ?: return null
         val (api, service) = manager()
-        val windows = ShellInstrumentMap.windowDump("windows") ?: return null
+        val owned = candidates(api, service, source.ownerPackage).filter { it.ownerUid == source.ownerUid }
+        val selected = visibleProjectedMap(owned, dump.displays, dump.windows, writing) { layerUid(context, it) }
+        if (SystemClock.elapsedRealtime() >= deadline) return null
+        if (selected?.first == source) return selected.second
+        onWindowLost()
+        return null
+    }
+
+    fun matchesWindow(context: Context, source: CarWithMapIdentity): Boolean {
+        if (source.boundCarPlusMap) {
+            // The card can remain alive behind a fullscreen map. Re-select on
+            // the verifier worker, with a single budget below the native 300 ms.
+            val deadline = SystemClock.elapsedRealtime() + 240L
+            return carPlusWriteProof(source, { SystemClock.elapsedRealtime() < deadline },
+                query = { section ->
+                    carPlusProofDump({ SystemClock.elapsedRealtime() < deadline },
+                        { ShellInstrumentMap.binderWindowDump(section, deadline) },
+                        { carPlusShell.read(deadline, SystemClock::elapsedRealtime) { ShellInstrumentMap.shellWindowDump(section, it) } })
+                },
+                select = { displays, windows ->
+                    val (api, service) = manager()
+                    val hosts = candidates(api, service, CarWithSourceProvider.Oppo.packageName)
+                    verifiedCarPlusWindow(context, hosts, displays, windows)?.first
+                },
+                stillBound = { matches(context, source) })
+        }
+        if (source.contentWindow || source.systemMapWindow)
+            return currentContentWindow(context, source, writing = true) {} != null && matches(context, source)
+        return currentXiaomiAmap(source, writing = true) {} && matches(context, source)
+    }
+
+    fun currentXiaomiAmap(source: CarWithMapIdentity, writing: Boolean, onWindowLost: () -> Unit): Boolean {
+        if (!source.xiaomiAmap || source.amapWindowToken == null || source.surfaceKey == null) return false
+        // A hidden card can survive a switch. Re-select among all CarWith displays
+        // after encoding, without holding the native write permit or retiring a newer ticket.
+        val deadline = SystemClock.elapsedRealtime() + if (writing) 240L else 120L
+        val dump = projectedWindows({ SystemClock.elapsedRealtime() < deadline }) { section ->
+            ShellInstrumentMap.queryWindow(true, { ShellInstrumentMap.binderWindowDump(section, deadline) },
+                { systemShell.read(deadline, SystemClock::elapsedRealtime) { ShellInstrumentMap.shellWindowDump(section, it) } })
+        } ?: return false
+        val owned = amapWriteCandidates(source, dump) {
+            val (api, service) = manager()
+            candidates(api, service, source.ownerPackage).filter { it.ownerUid == source.ownerUid }
+        }
+        if (SystemClock.elapsedRealtime() >= deadline) return false
+        val matches = matchesVisibleAmap(source, owned, dump)
+        if (SystemClock.elapsedRealtime() >= deadline) return false
+        if (!matches) onWindowLost()
+        return matches
+    }
+
+    internal fun systemWindowDump(section: String, deadline: Long = SystemClock.elapsedRealtime() + 120L): List<String>? {
+        return carPlusProofDump({ SystemClock.elapsedRealtime() < deadline },
+            { ShellInstrumentMap.binderWindowDump(section, deadline) },
+            { systemShell.read(deadline, SystemClock::elapsedRealtime) { ShellInstrumentMap.shellWindowDump(section, it) } })
+    }
+
+    fun currentSystemWindow(context: Context, source: CarWithMapIdentity, displays: List<String>,
+        direct: Boolean, onWindowLost: () -> Unit): InstrumentMapWindow? {
+        val (api, service) = manager()
+        val windows by lazy {
+            if (source.systemMapWindow) systemWindowDump("windows")
+            else ShellInstrumentMap.windowDump("windows", direct)
+        }
         val selected = if (source.carPlusOwner) {
-            verifiedCarPlusWindow(context, candidates(api, service, CarWithSourceProvider.Oppo.packageName), displays, windows)
+            val details = windows ?: return null
+            if (!completeCarPlusDump(displays) || !completeCarPlusDump(details)) return null
+            verifiedCarPlusWindow(context, candidates(api, service, CarWithSourceProvider.Oppo.packageName), displays, details)
         } else {
             val owned = candidates(api, service, source.ownerPackage).filter { it.ownerUid == source.ownerUid }
-            systemMapWindow(owned, displays, windows)
+            visibleProjectedMap(owned, displays, windows ?: return null) { layerUid(context, it) }
         }
         if (selected == null || selected.first != source) {
             onWindowLost()
@@ -272,7 +628,7 @@ internal object ShellCarWithMap {
                 field("ownerPackageName").orEmpty(), field("ownerUid")!!.toInt(), SpikeShell.MEDIA_CARD_DISPLAY_NAME))
         } else {
             if (CarWithSourceProvider.values().none { it.packageName == host }) return VideoFocus.Blocked
-            candidates(api, service, host).filter { source ->
+            candidates(api, service, host, mapOnly = false).filter { source ->
                 if (source.ownerPackage == host) {
                     (host != CarWithSourceProvider.Xiaomi.packageName || source.xiaomiParent) &&
                         dedicatedOwner(context, source)
@@ -301,21 +657,28 @@ internal object ShellCarWithMap {
             "no_carwith_candidate" else "no_virtual_display")
         if (matches.isEmpty() && !carPlus) return away("unverified_owner")
         // One bounded query for all candidates, independent of frame capture and off the UI thread.
-        val windows = ShellInstrumentMap.windowDump("displays")
+        val combined = if (owner == CarWithSourceProvider.Xiaomi.packageName)
+            runCatching { projectedWindows { ShellInstrumentMap.binderWindowDump(it) } }.getOrNull() else null
+        val windows = combined?.displays ?: (if (carPlus) carPlusObservationDump("displays") else ShellInstrumentMap.windowDump("displays"))
             ?: return if (carPlus) away("display_dump_failed") else null
-        val details by lazy { ShellInstrumentMap.windowDump("windows").orEmpty() }
+        val details by lazy {
+            combined?.windows ?: if (carPlus) carPlusObservationDump("windows").orEmpty() else ShellInstrumentMap.windowDump("windows").orEmpty()
+        }
         val selected = if (carPlus) {
-            if (details.isEmpty() || details.any { "DUMP TIMEOUT" in it }) return away("window_dump_failed")
+            if (details.isEmpty()) return away("window_dump_failed")
             var reason = "no_verified_carplus_window"
             verifiedCarPlusWindow(context, candidates, windows, details) { reason = it }?.first ?: return away(reason)
-        } else activeCarWithMapDisplay(matches, windows) { details }
+        } else if (owner == CarWithSourceProvider.Xiaomi.packageName) {
+            xiaomiMapDisplay(matches, windows, { details }) { layerUid(context, it) }
+        } else activeCarWithMapDisplay(matches, windows, { layerUid(context, it) }) { details }
         if (selected != null) {
-            if (read(api, service, selected.id, selected.carPlusOwner) != selected.displayOnly())
+            if (read(api, service, selected.id, selected.carPlusOwner, requirePowered = selected.requiresWindowProof) != selected.displayOnly())
                 return if (carPlus) away("display_identity_changed") else null
             if (!selected.carPlusOwner && !dedicatedOwner(context, selected)) return null
         }
+        if (selected?.contentWindow == true) return selected.wire() + projectedWindowFocus(selected, windows)
         if (owner != CarWithSourceProvider.Xiaomi.packageName) {
-            if (selected == null) return away("no_unique_amap_window")
+            if (selected == null) return away("no_unique_map_window")
             val focused = instrumentMapWindow(windows.asSequence(), selected.id)?.userId == selected.ownerUid / 100_000
             return selected.wire() + if (focused) "focused" else "away"
         }
@@ -331,14 +694,95 @@ internal object ShellCarWithMap {
             false -> "away"
             null -> "unknown"
         }
-        if (selected == null && focus == "away") return away("no_unique_amap_window")
+        if (selected == null && focus == "away") return away("no_unique_map_window")
         return (selected?.wire() ?: emptyArray()) + focus
     }
 
     fun matches(context: Context, source: CarWithMapIdentity): Boolean {
         val (api, service) = manager()
         if (source.carPlusOwner && source.windowToken == null) return false
-        return read(api, service, source.id, source.carPlusOwner) == source.displayOnly() &&
+        return read(api, service, source.id, source.carPlusOwner, requirePowered = source.requiresWindowProof) == source.displayOnly() &&
             if (source.carPlusOwner) trustedCarPlusHost(context, source) else dedicatedOwner(context, source)
     }
+
+    // Discovery runs off the capture path. If the bounded Binder dump failed,
+    // retry the entire section via dumpsys, never splice partial responses.
+    private val carPlusShell = CarPlusShellProof()
+    private val systemShell = CarPlusShellProof()
+
+    private fun carPlusObservationDump(section: String) =
+        carPlusProofDump({ true }, { ShellInstrumentMap.binderWindowDump(section) },
+            { ShellInstrumentMap.windowDump(section) })
+}
+
+// One handle per query. Timeout may race ProcessBuilder.start(), so registration
+// after cancellation must also terminate the child, never a later query's process.
+internal class WindowDumpCancellation {
+    private var cancelled = false
+    private var terminate: (() -> Unit)? = null
+
+    @Synchronized fun register(stop: () -> Unit) {
+        if (cancelled) stop() else terminate = stop
+    }
+
+    @Synchronized fun release() { terminate = null }
+
+    fun cancel() {
+        val stop = synchronized(this) {
+            cancelled = true
+            terminate.also { terminate = null }
+        }
+        stop?.invoke()
+    }
+}
+
+/** A slow shell fallback cannot hold the write permit or queue work behind another dump. */
+internal class CarPlusShellProof {
+    private val worker = java.util.concurrent.ThreadPoolExecutor(0, 1, 10L,
+        java.util.concurrent.TimeUnit.SECONDS, java.util.concurrent.SynchronousQueue(),
+        java.util.concurrent.ThreadFactory { task -> Thread(task, "CarPlus-window").apply { isDaemon = true } })
+
+    fun read(deadline: Long, now: () -> Long, query: (WindowDumpCancellation) -> List<String>?): List<String>? {
+        if (now() >= deadline) return null
+        val cancellation = WindowDumpCancellation()
+        val future = try {
+            worker.submit<List<String>?> { if (now() < deadline) query(cancellation) else null }
+        } catch (_: java.util.concurrent.RejectedExecutionException) { return null }
+        return try {
+            val remaining = deadline - now()
+            if (remaining <= 0L) null else future.get(remaining, java.util.concurrent.TimeUnit.MILLISECONDS)
+                ?.takeIf { now() < deadline }
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            null
+        } catch (_: java.util.concurrent.TimeoutException) {
+            null
+        } catch (_: java.util.concurrent.ExecutionException) {
+            null
+        } finally {
+            if (future.cancel(true)) runCatching { cancellation.cancel() }
+        }
+    }
+}
+
+internal fun completeCarPlusDump(lines: List<String>) =
+    lines.any { it.isNotBlank() } && lines.none { "DUMP TIMEOUT" in it }
+
+// An oversized Binder response can fail before the deadline. Otherwise a
+// successful legacy capture would be rejected on every write on that ROM.
+internal inline fun carPlusProofDump(inTime: () -> Boolean, binder: () -> List<String>?,
+    shell: () -> List<String>?): List<String>? {
+    val lines = try { binder()?.takeIf(::completeCarPlusDump) } catch (_: Exception) { null }
+    if (!inTime()) return null
+    return lines ?: shell()?.takeIf { inTime() && completeCarPlusDump(it) }
+}
+
+internal inline fun carPlusWriteProof(source: CarWithMapIdentity, inTime: () -> Boolean,
+    query: (String) -> List<String>?, select: (List<String>, List<String>) -> CarWithMapIdentity?,
+    stillBound: () -> Boolean): Boolean {
+    if (!source.boundCarPlusMap || !inTime()) return false
+    val displays = query("displays")?.takeIf(::completeCarPlusDump) ?: return false
+    if (!inTime()) return false
+    val windows = query("windows")?.takeIf(::completeCarPlusDump) ?: return false
+    return inTime() && select(displays, windows) == source && inTime() && stillBound() && inTime()
 }

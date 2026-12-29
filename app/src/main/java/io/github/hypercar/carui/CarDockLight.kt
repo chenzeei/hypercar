@@ -2,12 +2,14 @@ package io.github.hypercar.carui
 
 import android.animation.ValueAnimator
 import android.os.SystemClock
+import android.view.View
 import android.view.ViewTreeObserver
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.FloatState
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.CornerRadius
@@ -109,11 +111,11 @@ internal class DockLightClock {
     private var previous: Long? = null
     private var elapsed = 0L
 
-    fun advance(now: Long, active: Boolean): Float {
+    fun advance(now: Long, active: Boolean, mapActive: Boolean = false): Float {
         val last = previous
         if (!active || last == null) {
             previous = if (active) now else null
-        } else if (now - last >= 64L) {
+        } else if (now - last >= (if (mapActive) 120L else 64L)) {
             elapsed = (elapsed + minOf(now - last, 120L)) % 16_000L
             previous = now
         }
@@ -121,34 +123,54 @@ internal class DockLightClock {
     }
 }
 
-@Composable
-internal fun rememberCarLightPhase(): FloatState {
-    val view = LocalView.current
-    val lifecycle = LocalLifecycleOwner.current.lifecycle
-    val phase = remember { mutableFloatStateOf(0f) }
-    // Sample existing projection draws instead of starting an infinite frame loop.
-    DisposableEffect(view, lifecycle) {
-        val observer = view.viewTreeObserver
-        val clock = DockLightClock()
-        val listener = ViewTreeObserver.OnPreDrawListener {
-            val active = lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
-                view.isShown && ValueAnimator.areAnimatorsEnabled() &&
-                CarReceiverUi.state.value.screenOwned != false && !MapController.mapActive
-            phase.floatValue = clock.advance(SystemClock.uptimeMillis(), active)
-            true
-        }
-        observer.addOnPreDrawListener(listener)
-        onDispose {
-            if (observer.isAlive) observer.removeOnPreDrawListener(listener)
-        }
+internal val LocalPanelPhase = staticCompositionLocalOf<CarLightPhase?> { null }
+
+// One listener for all visible effects. Static pages don't sample the clock.
+internal class CarLightPhase(private val view: View, private val lifecycle: Lifecycle) {
+    private val clock = DockLightClock()
+    private val phase = mutableFloatStateOf(0f)
+    private var users = 0
+    private val listener = ViewTreeObserver.OnPreDrawListener {
+        val active = lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
+            view.isShown && ValueAnimator.areAnimatorsEnabled() &&
+            CarReceiverUi.state.value.screenOwned != false && !MapController.switchingVideoSource
+        val next = clock.advance(SystemClock.uptimeMillis(), active, MapController.mapActive)
+        if (phase.floatValue != next) phase.floatValue = next
+        true
     }
 
-    return phase
+    @Composable
+    fun observe(): FloatState {
+        DisposableEffect(this) {
+            if (users++ == 0) view.viewTreeObserver.addOnPreDrawListener(listener)
+            onDispose {
+                if (--users == 0) {
+                    view.viewTreeObserver.takeIf { it.isAlive }?.removeOnPreDrawListener(listener)
+                    clock.advance(0L, false)
+                }
+            }
+        }
+        return phase
+    }
 }
 
 @Composable
-internal fun Modifier.dockLight(horizontal: Boolean, phase: FloatState): Modifier {
+internal fun rememberCarLightPhase(): CarLightPhase {
+    val view = LocalView.current
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    return remember(view, lifecycle) { CarLightPhase(view, lifecycle) }
+}
+
+@Composable
+internal fun panelLightPhase(): FloatState =
+    LocalPanelPhase.current?.observe() ?: remember { mutableFloatStateOf(0f) }
+
+@Composable
+internal fun Modifier.dockLight(horizontal: Boolean): Modifier {
+    if (LocalDesktopStyle.current == DesktopStyle.MINIMAL) return this
+    val phase = panelLightPhase()
     val dark = CarDark
+    val prism = LocalDesktopStyle.current == DesktopStyle.CRYSTAL
     // The enclosing glass clips the light. Keep the wallpaper and icons in separate
     // display lists so that only the changing edge lighting has to be recorded.
     return graphicsLayer().drawWithCache {
@@ -173,8 +195,8 @@ internal fun Modifier.dockLight(horizontal: Boolean, phase: FloatState): Modifie
         )
         // Three-layer crystal refraction along each edge:
         // dark mode = pure white crystal light; light mode = subtle ice-cyan / prism-indigo dispersion + pure white core.
-        val auraPrimary = glow(if (dark) Color(0x78FFFFFF) else Color(0x4638BDF8), midStop = .50f, midAlpha = .42f)
-        val auraSecondary = glow(if (dark) Color(0x5CF2F7FF) else Color(0x3C6366F1), midStop = .50f, midAlpha = .42f)
+        val auraPrimary = glow(if (prism) Color(0x9691EFFF) else if (dark) Color(0x78FFFFFF) else Color(0x4638BDF8), midStop = .50f, midAlpha = .42f)
+        val auraSecondary = glow(if (prism) Color(0xAAB9A6FF) else if (dark) Color(0x5CF2F7FF) else Color(0x3C6366F1), midStop = .50f, midAlpha = .42f)
         val caustic = glow(if (dark) Color(0xB8FFFFFF) else Color(0xD0FFFFFF), midStop = .38f, midAlpha = .56f)
         val gleam = glow(Color.White.copy(alpha = if (dark) .96f else 1f), midStop = .26f, midAlpha = .65f)
         val auraSpread = width * if (dark) .48f else .38f

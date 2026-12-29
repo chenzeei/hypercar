@@ -188,6 +188,23 @@ ROOT 样本由模拟器资料打包，包含 MGU 的 `release` 配置，现场 B
 
 报文实现见 [CSM 字段与数组解析](../app/src/main/java/io/github/hypercar/iap2/Iap2Messages.kt)、[蓝牙会话](../app/src/main/java/io/github/hypercar/iap2/Iap2SenderSession.kt)、[Wi-Fi iAP2](../app/src/main/java/io/github/hypercar/iap2/WifiIap2Protocol.kt)。
 
+### ID8.5 交接与主屏退出的对照
+
+两份日志都来自 734，接收端和手机不同。表中时间以各自的 `disableBluetooth` 写完为零点。
+
+| 观察项 | [MGU-56-BMW，11:54:33.133](https://github.com/user-attachments/files/36910293/hypercar-log-20261228-115525.txt) | [MGU-81，13:34:17.700](https://github.com/user-attachments/files/36911273/hypercar-log-20261228-133657.txt) |
+| --- | --- | --- |
+| 手机身份与端点 | 生成地址，控制器未核实，未取得 Wi-Fi 站点地址，mDNS 补拨 | 手动地址与控制器匹配，已取得 Wi-Fi 站点地址，ctrl 邀请 |
+| 写命令时与 RTSP 回复 | `WAIT_PEER`，+98 ms 收到 200 | `WAIT_PEER`，+9 ms 收到 200 |
+| Wi-Fi iAP2 | 到会话结束仍为零收包 | +63 ms 收到 Detect，+607 ms 进入 `READY_TRANSPORT` |
+| RFCOMM 结束 | +17,944 ms，未完成交接 | +671 ms，已完成交接 |
+
+MGU-56-BMW 四次非本地取消的 RFCOMM 均持续约 26 秒，结束前收到停止电源订阅的 `0xAE02`。其中一次重连没有新的 AirPlay 启动或 `disableBluetooth`，主屏也持续推流。固件 `devicemanager` 的 `+0x1193118` 附近确有 25,000 的计时参数，关联的是 `cbBTStartDisc` 的自动配对中止计时器，尚无证据表明它负责关闭本次 RFCOMM。
+
+固件 `carplay` 的 `mobilephone:` 位于图形上下文处理区域（`+0x5be5e8`）。11:54:51.112 收到 `changeUIContext`，11:54:51.123 车机借用主屏（`unborrowConstraint=1000`），手机只拆视频流，11:54:53.193 车机正式索回主屏。上下文通知不能用来推断电话状态或触发重新申请主屏。
+
+复测时保持原配对与档案，先只核实手机蓝牙地址，再对照 `SESSION-ORIGIN`、`BMW-HANDOFF`、`WIFI-IAP` 和 `MODES`。若同时启用 Shizuku，Wi-Fi 站点地址也可能变化，应分别记录。仅凭两份日志无法确定哪一个差异导致车机未发起 Wi-Fi iAP2。
+
 ## Wi-Fi 状态订阅、通话与音乐卡片
 
 固件 `libNmeIAP.so` 有电源、蓝牙连接、通话、通信及 Now Playing 的订阅或回调。定位点包括 `StartBluetoothConnectionUpdates`（`+0x1e6d38`）、`StartCallStateUpdates`（`+0x1e6e40`）、`OnCommunicationsUpdate`（`+0x1e8198`）、`OnNowPlayingUpdate`（`+0x208328`）和 `OnNowPlayingCoverArt`（`+0x201578`）。
@@ -215,11 +232,11 @@ ROOT 样本由模拟器资料打包，包含 MGU 的 `release` 配置，现场 B
 
 本样本的 `ivi_fs/rootfs/etc/carplay.conf` 在主屏各配置中写有 `MAX_FPS` 30 或 60。`KOMBI_DISPLAY.AZV_HIGH` 给出 1920×900、物理尺寸 234×110 mm 和安全区 (514,192,612,526)，没有给出 `MAX_FPS`。`libNmeCarPlay.so` 的副屏字典构造路径（`0x97500–0x9757c`）写入类型 111、尺寸与可选 URL，这段也未写入 `maxFPS`。目前无法据此确定仪表解码帧率上限或最低刷新要求。
 
-经本轮认证的宝马 IC 在没有新转向信息时也按 500 ms 间隔请求下一张底图，车机声明 1 FPS 时仍等待 1 秒。间隔从写完上一帧起算，实际帧率还包含取图、编码和写入耗时。普通仪表沿用原先的每秒刷新及提示变化提前刷新逻辑。
+经本轮认证的宝马 IC 即使没有新转向信息，也按协商帧率请求底图。5 FPS 时每帧预算 200 ms，车机声明 1 FPS 时为 1 秒。从采样开始计时，取图、编码和写入计入该帧预算，超时不追赶补帧。共享纹理静止时可以额外等待新画面。普通仪表沿用每秒刷新及提示变化提前刷新逻辑。
 
 复测时记录屏幕停更的时刻，按同一个 RTSP 和仪表连接 ID 对照以下记录。
 
-- `CLUSTER: source progress` 的像素网格在叠加转向提示前取样。静止画面本身不触发重建。
+- `CLUSTER: source progress` 与 `CLUSTER-PERF` 分别汇总[手机采样和发送耗时](NAVIGATION.md)。外部地图的像素网格在叠加提示前取样，静止画面本身不触发重建。
 - `type111 progress` 记录本条 TCP 的累计确认字节、未发送字节、发送队列、重传、平均写帧率和最近的 IDR 间隔。ACK 只能确认对端 TCP 栈收到数据。
 - `CLUSTER-FEEDBACK` 从已有的反馈回复中提取对应仪表的 `rfps` 和 `ltnc`。`CLUSTER-METRICS` 复用 ID8.5 实时主音频已有的统计请求，不增加轮询。没有符合条件的音频流时，可能只有前一条记录。字段缺失记为未知，明确返回 0 时保留 0。旧连接的回复不沿用到新连接。
 

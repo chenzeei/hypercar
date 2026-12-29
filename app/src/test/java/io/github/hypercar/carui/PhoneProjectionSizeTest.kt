@@ -6,6 +6,68 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PhoneProjectionSizeTest {
+    @Test fun qishuiKeepsDensityAndSmallestWidthAcrossLandscapeResizes() {
+        val full = PhoneProjectionSize(2708, 800, 213)
+        val card = PhoneProjectionSize(693, 653, 267)
+        for (cardFirst in listOf(true, false)) {
+            val panes = MusicPaneSizes(QISHUI_PACKAGE)
+            val first = if (cardFirst) card else full
+            assertEquals(first, panes.resolve(first, cardFirst))
+            // The first visit to the other pane supplies its actual view dimensions.
+            val paired = panes.resolve(if (cardFirst) full else card, !cardFirst)
+            repeat(12) {
+                val large = panes.resolve(full, false)
+                val small = panes.resolve(card, true)
+                assertEquals(paired, if (cardFirst) large else small)
+                assertEquals(large.dpi, small.dpi)
+                assertEquals(large.height, small.height)
+                assertEquals(full.width, large.width)
+                assertEquals(full.height, large.height)
+                assertTrue(kotlin.math.abs(small.width * card.height - small.height * card.width) <= card.height)
+                assertTrue(kotlin.math.abs(small.height * 160 / small.dpi - card.height * 160 / card.dpi) <= 1)
+            }
+        }
+    }
+
+    @Test fun qishuiUsesMeasuredPaneDimensionsOnlyWithinOneProjection() {
+        val full = PhoneProjectionSize(2708, 800, 213)
+        val panes = MusicPaneSizes(QISHUI_PACKAGE)
+        panes.resolve(full, false)
+        val tiny = PhoneProjectionSize(240, 220, 120)
+        panes.resolve(PhoneProjectionSize(693, 653, 267), true)
+        assertEquals(tiny, panes.resolve(tiny, false))
+        val next = MusicPaneSizes(QISHUI_PACKAGE)
+        assertEquals(full, next.resolve(full, false))
+        val ultraWide = PhoneProjectionSize.musicCard(4096, 216, 1f)
+        assertEquals(ultraWide, next.resolve(ultraWide, true))
+        assertEquals(120, next.resolve(full, false).dpi)
+    }
+
+    @Test fun stableMusicBufferRespectsLimitsAspectAndTouchAndDoesNotChangeOtherOwners() {
+        val full = PhoneProjectionSize(2708, 800, 213)
+        for (card in listOf(PhoneProjectionSize(1108, 384, 170), PhoneProjectionSize(384, 1108, 170))) {
+            val panes = MusicPaneSizes(QISHUI_PACKAGE)
+            panes.resolve(full, false)
+            val small = panes.resolve(card, true)
+            val large = panes.resolve(full, false)
+            assertEquals(large.dpi, small.dpi)
+            assertEquals(large.height, minOf(small.width, small.height))
+            assertTrue(maxOf(small.width, small.height) <= 2048)
+            assertTrue(large.width <= full.width && large.height <= full.height)
+            assertTrue(large.height * 160 >= 360 * small.dpi)
+            assertTrue(kotlin.math.abs(large.width * full.height - large.height * full.width) <= full.height)
+            val fitted = small.fitRegion(card.width, card.height)
+            val region = ProjectionRegion(0, 0, small.width, small.height)
+            assertEquals(small.width - 1, region.sourceX(fitted.width - .01f, fitted.width))
+            assertEquals(small.height - 1, region.sourceY(fitted.height - .01f, fitted.height))
+            for (unaffected in listOf(MusicPaneSizes("com.tencent.qqmusic"), MusicPaneSizes("com.ss.android.ugc.aweme"))) {
+                assertEquals(full, unaffected.resolve(full, false))
+                assertEquals(card, unaffected.resolve(card, true))
+                assertEquals(full, unaffected.resolve(full, false))
+            }
+        }
+    }
+
     @Test fun identicalGeometryDoesNotConflateTwoWindowAttachments() {
         val size = PhoneProjectionSize(480, 640, 200)
         val crop = ProjectionRegion(10, 0, 470, 640)
@@ -71,6 +133,46 @@ class PhoneProjectionSizeTest {
         assertFalse(fitted.contains(30f, 100f))
         assertEquals(225, appBounds.sourceX(225f - fitted.left, fitted.width))
         assertEquals(345, appBounds.sourceY(345f - fitted.top, fitted.height))
+    }
+
+    @Test fun weChatFloatingWindowKeepsPhoneDpiAndLogicalSizeOnReturn() {
+        val requested = PhoneProjectionSize(1033, 610, 267)
+        val actual = requested.forApp(ProjectionApps.WECHAT_PACKAGE, phone.dpi, card = true)
+        assertEquals(PhoneProjectionSize(1857, 1097, 480), actual)
+        val source = ProjectionRegion(0, 0, actual.width, actual.height)
+        val fit = actual.fitRegion(1033, 610)
+        assertEquals(0, source.sourceX(0f, fit.width))
+        assertEquals(1856, source.sourceX(fit.width - .01f, fit.width))
+        assertEquals(1096, source.sourceY(fit.height - .01f, fit.height))
+        assertEquals(requested, requested.forApp("com.tencent.qqmusic", phone.dpi, card = true))
+        assertEquals(requested, requested.forApp("com.tencent.mm.other", phone.dpi, card = true))
+    }
+
+    @Test fun weChatTabletFallbackAndNewCardStayAtTheSamePhoneDensity() {
+        for (dpi in listOf(320, 400, 480, 560, 640)) {
+            val tablet = PhoneProjectionSize.WECHAT_TABLET.forApp("com.tencent.mm", dpi, false)
+            val landscape = phone.expanded(2732, 800).forApp("com.tencent.mm", dpi, false)
+            val card = PhoneProjectionSize.musicCard(900, 600, 1.5f).forApp("com.tencent.mm", dpi, true)
+            for (target in listOf(tablet, landscape, card)) {
+                assertEquals(dpi, target.dpi)
+                assertTrue(target.width <= 3584 && target.height <= 1800)
+            }
+            assertTrue(card.width <= 2048)
+            assertEquals(card, card.forApp("com.tencent.mm", dpi, true))
+            assertEquals(3584f / 1800f, tablet.width.toFloat() / tablet.height, .001f)
+        }
+    }
+
+    @Test fun weChatAppliesBufferLimitsEvenAtPhoneDensityAndAfterRounding() {
+        for ((w, h) in listOf(5120 to 2160, 2160 to 5120, 4096 to 4096, 4096 to 700)) {
+            val requested = PhoneProjectionSize(w, h, phone.dpi)
+            val actual = requested.forApp("com.tencent.mm", phone.dpi, false)
+            assertEquals(phone.dpi, actual.dpi)
+            assertTrue(maxOf(actual.width, actual.height) <= 3584)
+            assertTrue(actual.width * actual.height <= 3584 * 1800)
+            assertEquals(actual, actual.forApp("com.tencent.mm", phone.dpi, false))
+            assertEquals(requested, requested.forApp("com.tencent.qqmusic", phone.dpi, false))
+        }
     }
 
     @Test fun weChatTabletFitsAndCentersWithinWideReceiverCanvas() {

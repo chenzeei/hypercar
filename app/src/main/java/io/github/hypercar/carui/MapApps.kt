@@ -3,8 +3,18 @@ package io.github.hypercar.carui
 import android.content.Context
 import android.os.SystemClock
 import io.github.hypercar.R
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
-enum class MapPresentation(val mode: Int) { CARD(2), FULLSCREEN(1) }
+enum class MapPresentation(val mode: Int) {
+    CARD(2), FULLSCREEN(1);
+
+    // The desktop still uses the card GPU bridge and input coordinates. Only
+    // the phone AMap activity needs full UCar controls instead of MAP_PREVIEW.
+    internal fun nativeLayout(provider: MapProvider): MapPresentation =
+        if (provider == MapProvider.AMAP) FULLSCREEN else this
+}
 
 internal enum class AmapEntry { CAR_SPLASH, CAR_MAP, PHONE_LAUNCHER, PHONE_SPLASH }
 
@@ -32,21 +42,31 @@ internal fun amapStartArguments(displayId: Int, presentation: MapPresentation, e
     }
 }
 
-enum class MapProvider(val id: String, @androidx.annotation.StringRes val labelRes: Int, val packageName: String) {
-    AMAP("amap", R.string.car_amap, "com.autonavi.minimap"),
-    BAIDU("baidu", R.string.car_baidu_maps, "com.baidu.BaiduMap"),
-    GOOGLE("google", R.string.car_google_maps, "com.google.android.apps.maps"),
-    AMAP_AUTO("amap_auto", R.string.car_amap_auto, "com.autonavi.amapauto"),
+enum class MapProvider(val id: String, @androidx.annotation.StringRes val labelRes: Int, val packageName: String,
+                       internal val mapActivity: String) {
+    AMAP("amap", R.string.car_amap, "com.autonavi.minimap", "com.autonavi.map.activity.UcarMapActivity"),
+    BAIDU("baidu", R.string.car_baidu_maps, "com.baidu.BaiduMap", "com.baidu.hicar.HiCarMapsActivity"),
+    GOOGLE("google", R.string.car_google_maps, "com.google.android.apps.maps", "com.google.android.maps.MapsActivity"),
+    AMAP_AUTO("amap_auto", R.string.car_amap_auto, "com.autonavi.amapauto", "com.autonavi.amapauto.MainMapActivity"),
     // Append new providers: installed() preserves declaration order for fallback.
-    YANDEX("yandex", R.string.car_yandex_navi, "ru.yandex.yandexnavi");
+    YANDEX("yandex", R.string.car_yandex_navi, "ru.yandex.yandexnavi", "ru.yandex.yandexnavi.core.NavigatorActivity");
 
     internal val supportsAmapOutputs: Boolean get() = this == AMAP || this == AMAP_AUTO
-    internal fun instrumentSource(nativeLayout: Boolean) = this == AMAP_AUTO || this == AMAP && nativeLayout
+    internal val supportsInstrumentMap: Boolean get() = mapActivity.isNotBlank()
+    internal val needsMapTaskCheck get() = !supportsAmapOutputs
+    internal fun instrumentSource(nativeLayout: Boolean) = supportsInstrumentMap && (!usesCarInterface || nativeLayout)
     internal val usesCarInterface: Boolean get() = this == AMAP || this == BAIDU
 
-    // Amap handles its own map palette, including its native night rendering.
+    // Both UCar activities use the native palette. Baidu's welcome screen can
+    // succeed on the wrong display, so wait for this attachment's task check.
+    internal fun acceptsUcarNight(nativeLayout: Boolean, baidu: MapTaskAccess?) = nativeLayout && when (this) {
+        AMAP -> baidu == null
+        BAIDU -> baidu?.confirmed == true && baidu.current()
+        else -> false
+    }
+
     internal fun needsNightShade(night: Boolean?) =
-        this != AMAP && this != AMAP_AUTO && night == true
+        !usesCarInterface && this != AMAP_AUTO && night == true
 
     // AMap's activity relaunches on a density change, even when Android keeps its task ID.
     internal fun projectionDensityDpi(defaultDpi: Int, canvasHeight: Int, liveDpi: Int? = null): Int {
@@ -65,25 +85,18 @@ enum class MapProvider(val id: String, @androidx.annotation.StringRes val labelR
         val activity = when (this) {
             AMAP -> return "am " + amapStartArguments(displayId, presentation,
                 if (initial) AmapEntry.CAR_SPLASH else AmapEntry.CAR_MAP).joinToString(" ")
-            AMAP_AUTO -> return "am start --activity-single-top -n $packageName/$AUTO_MAIN_ACTIVITY " +
+            AMAP_AUTO -> return "am start --activity-single-top -n $packageName/$mapActivity " +
                 "--display $displayId"
             BAIDU -> "com.baidu.hicar.HiCarWelcomeScreen"
             GOOGLE -> return "am start --activity-single-top -a android.intent.action.MAIN " +
                 "-c android.intent.category.LAUNCHER -p $packageName --display $displayId"
-            YANDEX -> return "am start --activity-single-top -n $packageName/$YANDEX_MAIN_ACTIVITY " +
+            YANDEX -> return "am start --activity-single-top -n $packageName/$mapActivity " +
                 "--display $displayId"
         }
         return "am start --activity-single-top -n $packageName/$activity " +
             "-a com.ucar.intent.action.UCAR -c com.ucar.intent.category.UCAR " +
             "--ez isUcarMode true --ei screenMode 1 --ei displayId $displayId " +
             "--ez isUCarNaviUseVerticalScreenLayout false --display $displayId"
-    }
-
-    companion object {
-        /** 高德车机版主界面。 */
-        internal const val AUTO_MAIN_ACTIVITY = "com.autonavi.amapauto.MainMapActivity"
-        /** Yandex 导航主界面（其 LAUNCHER filter 不含 CATEGORY_DEFAULT，需显式组件启动）。 */
-        internal const val YANDEX_MAIN_ACTIVITY = "ru.yandex.yandexnavi.core.NavigatorActivity"
     }
 }
 
@@ -176,19 +189,20 @@ internal class MapLaunchSession(retainedPhone: Boolean = false) {
         if (preferred == MapProvider.AMAP_AUTO && actual == MapProvider.AMAP) phone.value = PhoneFallback.BOUND
     }
 
-    fun fallbackToPhone(installed: List<MapProvider>): Boolean {
-        if (phone.value != PhoneFallback.NONE || MapProvider.AMAP !in installed) return false
+    fun fallbackToPhone(installed: List<MapProvider>, unconfirmed: Boolean = false): Boolean {
+        if (unconfirmed || phone.value != PhoneFallback.NONE || MapProvider.AMAP !in installed) return false
         phone.value = PhoneFallback.REQUESTED
         return true
     }
 }
 
 object MapApps {
-    @Volatile internal var launchSession = MapLaunchSession()
-        private set
+    private val sessions = MutableStateFlow(MapLaunchSession())
+    internal val launchSessions = sessions.asStateFlow()
+    internal val launchSession get() = sessions.value
 
     internal fun resetLaunchSession(retained: MapProvider? = null) {
-        launchSession = launchSession.forReconnect(retained)
+        sessions.value = launchSession.forReconnect(retained)
     }
 
     private const val NAVIGATION_PACKAGE_CHECK_MS = 1_000L
@@ -216,10 +230,32 @@ object MapApps {
         return launchSession.resolve(CarUiSettings.defaultMap, providers)
     }
 
-    internal fun hasAutoTask(tasks: List<MediaTaskWindow.Task>, displayId: Int): Boolean =
-        displayId > 0 && tasks.any {
-            it.displayId == displayId && it.visible && it.belongsTo(MapProvider.AMAP_AUTO.packageName)
+    internal fun hasMapTask(tasks: List<MediaTaskWindow.Task>, displayId: Int, provider: MapProvider): Boolean {
+        if (displayId <= 0) return false
+        val visible = tasks.filter { it.displayId == displayId && it.visible }
+        if (provider.needsMapTaskCheck) {
+            // Launcher, consent page and map can share a package and task.
+            val task = visible.singleOrNull() ?: return false
+            return task.belongsTo(provider.packageName) && task.topClassName == provider.mapActivity
         }
+        return visible.any { it.belongsTo(provider.packageName) }
+    }
+
+    internal suspend fun confirmMapDisplay(displayId: Int, provider: MapProvider, current: () -> Boolean,
+                                          snapshot: suspend () -> List<MediaTaskWindow.Task>?): Boolean {
+        // HiCar can spend several seconds at its welcome screen. Its independent worker
+        // can back off without blocking the card. Keep Auto's synchronous launch budget.
+        val async = provider.needsMapTaskCheck
+        val waits = if (async) longArrayOf(0, 250, 250, 500, 1000, 2000, 4000) else longArrayOf(0, 250, 250, 250, 250, 250)
+        for (wait in waits) {
+            delay(wait)
+            if (!current()) return false
+            val tasks = snapshot()
+            if (tasks == null && !async) return false
+            if (tasks != null && hasMapTask(tasks, displayId, provider)) return current()
+        }
+        return false
+    }
 
     internal fun supportsAmapOutputs(context: Context): Boolean = selectedForNavigation(context)?.supportsAmapOutputs == true
 

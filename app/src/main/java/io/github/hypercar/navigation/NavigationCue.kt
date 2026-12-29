@@ -4,6 +4,8 @@ import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.StampedLock
 import kotlin.math.roundToLong
 
+internal fun NavigationCue?.isGuiding() = this?.state == 1 || this?.state == 5
+
 /** Actual source facts only, from a map notification or verified CarWith navigation message. */
 data class NavigationCue(
     val instruction: String,
@@ -28,6 +30,8 @@ data class NavigationCue(
     val hudSignal: HudSignal? = null,
     /** Auto may issue identical turn text at consecutive junctions. Scoped to routeGeneration. */
     val autoManeuverSequence: Int? = null,
+    /** Local write guard. The native route can survive a Link replan or a window replacement. */
+    val projectedHudSource: ProjectedHudSource? = null,
 ) {
     init {
         require(state in 0..6)
@@ -38,6 +42,8 @@ data class NavigationCue(
         require('\u0000' !in instruction && instruction.encodeToByteArray().size <= 512)
     }
 }
+
+data class ProjectedHudSource(val window: Long?, val linkEpoch: Long, val carPlus: Boolean = false)
 
 /** Short-lived annotation for the current HUD maneuver only. */
 data class HudSignal(val text: String, val observedAt: Long, @androidx.annotation.StringRes val color: Int)

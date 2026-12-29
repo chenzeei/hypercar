@@ -46,6 +46,8 @@ internal sealed interface TelecomCallSnapshot {
 
 internal data class CallAudioBridgeIdentity(val lease: String, val retryKey: String)
 
+internal enum class CallMuteAccess { READY, REFRESHING, REVOKED }
+
 /** Reads Telecom's active PSTN leg using the existing authorized shell service. */
 internal class ShellCallIdentity(
     private val elapsed: () -> Long = SystemClock::elapsedRealtime,
@@ -430,9 +432,15 @@ internal class ShellCallIdentity(
     private fun freshSampleLocked(now: Long) = sample?.takeIf { it.remainingAt(now) > 0 }
 
     /** Last check after fsync: read one immutable snapshot without waiting on a Telecom reader. */
-    fun muteDispatchCurrent(identity: String): Boolean = sample?.let {
-        it.identity == identity && it.refresh == Refresh.IDLE && it.remainingAt(elapsed()) > 0
-    } == true
+    fun muteAccess(identity: String): CallMuteAccess {
+        val now = elapsed()
+        val lease = sample
+        return when {
+            lease == null || lease.identity != identity || lease.remainingAt(now) <= 0 -> CallMuteAccess.REVOKED
+            lease.refresh != Refresh.IDLE -> CallMuteAccess.REFRESHING
+            else -> CallMuteAccess.READY
+        }
+    }
 
     fun matchesCached(identity: String): Boolean = synchronized(stateLock) {
         freshSampleLocked(elapsed())?.identity == identity
@@ -512,17 +520,20 @@ internal class ShellCallIdentity(
         if (sample != null && freshSampleLocked(elapsed()) == null) "telecom_identity_expired" else status
     }
 
-    // A Telecom dump can finish after a precise-state change, or after Telecom has
-    // switched foreground legs with exactly the same Android call roles.
-    fun checkedRecoveryCall(read: () -> Long?): Long? {
+    class RecoveryCall(val number: Long, val current: () -> Boolean)
+
+    // A Telecom dump or a subsequent AudioService read can finish after a precise-state
+    // change, or after Telecom has switched foreground legs with identical Android roles.
+    fun checkedRecoveryCall(read: () -> Long?): RecoveryCall? {
         val (generation, lease) = synchronized(stateLock) { boundary to sample?.identity }
         val reported = read() ?: return null
-        return synchronized(stateLock) {
-            if (boundary != generation || sample?.identity != lease) return null
-            val current = freshSampleLocked(elapsed())?.callId
-            if (current != null && current != "TC@$reported") return null
-            reported
-        }
+        return RecoveryCall(reported) {
+            synchronized(stateLock) {
+                val current = freshSampleLocked(elapsed())?.callId
+                boundary == generation && sample?.identity == lease &&
+                    (current == null || current == "TC@$reported")
+            }
+        }.takeIf { it.current() }
     }
 
     fun verifiedCallNumber(identity: String): Long? = synchronized(stateLock) {
