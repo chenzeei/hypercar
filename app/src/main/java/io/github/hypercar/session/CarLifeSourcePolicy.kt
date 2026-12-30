@@ -9,6 +9,9 @@ import io.github.hypercar.settings.SettingsStore
 
 /** Entry lifecycle uses the attempt snapshot; wire protocol is negotiated separately in Rust. */
 internal object CarLifeSourcePolicy {
+    fun samsungAudioDiagnostics(source: String, manufacturer: String): Boolean =
+        source == "system_carlife" && manufacturer.equals("samsung", ignoreCase = true)
+
     fun isGateway(source: String) = source == "carwith" || source == "system_carlife"
     fun nativeTrackKey(source: String, usage: Int) =
         (usage == 0xB5 || usage == 0xB6) && isGateway(source)
@@ -44,6 +47,13 @@ internal object CarLifeSourcePolicy {
             null -> true
         } ||
             source == "system_carlife" && systemCallAudio && shizukuReady
+
+    fun carPlusWechat(source: String, provider: CarWithSourceProvider?, sdk: Int, calls: Boolean,
+                      shizuku: Boolean, optedIn: Boolean) =
+        source == "carwith" && provider == CarWithSourceProvider.Oppo && sdk >= 36 && calls && shizuku && optedIn
+
+    fun bmwPhoneKeys(source: String, provider: CarWithSourceProvider?, profile: String?, calls: Boolean) =
+        source == "carwith" && provider == CarWithSourceProvider.Oppo && profile == HeadUnitProfiles.BMW_ID85.id && calls
 
     fun carPlusCallKey(profileId: String) = "carplus_call_audio_$profileId"
     fun xiaomiCallKey(profileId: String) = "xiaomi_call_audio_$profileId"

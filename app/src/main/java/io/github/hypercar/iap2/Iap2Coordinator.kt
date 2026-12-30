@@ -108,7 +108,12 @@ class Iap2EndpointGeneration internal constructor(
     internal fun authenticatedDiscoveryLink(attempt: Long): Boolean =
         attempt > 0 && (discoverySuccessWritten == attempt || standbySuccess?.get() == attempt) &&
             canPublish && verifiedMfiKey != null
-    internal fun confirmMfi(key: java.security.PublicKey) { verifiedMfiKey = key }
+    @Volatile internal var mfiVerifiedAtMs: Long? = null
+        private set
+    internal fun confirmMfi(key: java.security.PublicKey) {
+        verifiedMfiKey = key
+        mfiVerifiedAtMs = System.nanoTime() / 1_000_000
+    }
     internal fun mfiKey(): java.security.PublicKey? =
         if (canPublish) verifiedMfiKey ?: parent?.mfiKey() else null
     internal fun claimPairingRecovery(): Boolean =
@@ -206,6 +211,7 @@ class Iap2Coordinator(
     /** 车机此刻是否在范围内（蓝牙链路已连上，或手机正连着它的 Wi-Fi）。 */
     private val carPresent: (String) -> Boolean,
     private val onMfiResult: (Long, Boolean, () -> Boolean) -> Unit = { _, _, _ -> },
+    private val silentAttempt: () -> Long? = { null },
 ) {
 
     private val appContext = context.applicationContext
@@ -318,6 +324,7 @@ class Iap2Coordinator(
                     profile = profile,
                     canStartSession = canStartSession,
                     sessionInFlight = sessionInFlight,
+                    silentAttempt = silentAttempt,
                     log = log,
                     onEndpoint = { proposed -> endpointCallback?.invoke(proposed) == true },
                     onInboundSession = onInboundSession,

@@ -40,10 +40,15 @@ object StartupRequirements {
                     .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
                 true
             }.getOrDefault(false)
+            HyperCarRepo.log("SYSTEM-CARLIFE: user_entry=samsung_wireless submitted=$opened")
             if (opened) return true
         }
         val intent = context.packageManager.getLaunchIntentForPackage(pkg) ?: return false
-        return runCatching { context.startActivity(intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)) }.isSuccess
+        val submitted = runCatching { context.startActivity(intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)) }.isSuccess
+        if (CarLifeSourcePolicy.samsungAudioDiagnostics("system_carlife", android.os.Build.MANUFACTURER)) {
+            HyperCarRepo.log("SYSTEM-CARLIFE: user_entry=launcher submitted=$submitted")
+        }
+        return submitted
     }
 
     internal fun launcher(context: Context, pkg: String) = runCatching {
@@ -67,6 +72,10 @@ object StartupRequirements {
             (permission.isNullOrEmpty() || context.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED)
     }.getOrDefault(false)
 
+    internal fun bluetoothEnabled(context: Context): Boolean = runCatching {
+        context.getSystemService(BluetoothManager::class.java)?.adapter?.isEnabled == true
+    }.getOrDefault(false)
+
     fun read(context: Context): StartupReadiness = StartupReadiness(
         source = SettingsStore.carSource.takeIf { SettingsStore.carSourceSelected },
         missingPermissions = AppPermissions.missingRequired(context).map {
@@ -78,9 +87,7 @@ object StartupRequirements {
                 PermGroup.PhoneState -> "授予电话状态权限"
             }
         },
-        bluetoothEnabled = runCatching {
-            context.getSystemService(BluetoothManager::class.java)?.adapter?.isEnabled == true
-        }.getOrDefault(false),
+        bluetoothEnabled = bluetoothEnabled(context),
         wifiEnabled = runCatching {
             context.applicationContext.getSystemService(WifiManager::class.java)?.isWifiEnabled == true
         }.getOrDefault(false),

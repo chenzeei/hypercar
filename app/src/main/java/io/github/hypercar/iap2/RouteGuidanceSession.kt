@@ -1,11 +1,13 @@
 package io.github.hypercar.iap2
 
+import io.github.hypercar.core.HudGuidanceStatus
 import io.github.hypercar.navigation.HudSignal
 import io.github.hypercar.navigation.NavigationCue
 import io.github.hypercar.navigation.NavigationLane
 import io.github.hypercar.navigation.ProjectedHudSource
 import io.github.hypercar.navigation.UpcomingNavigationManeuver
 import java.math.BigDecimal
+import java.math.RoundingMode
 import java.util.BitSet
 
 /** One AirPlay session, including iAP2 reauthentication and component resubscriptions. */
@@ -38,6 +40,7 @@ internal class RouteGuidanceSession(
     private val receiverTripCache: ReceiverTripCache? = null,
     private val includeJunctionGeometry: Boolean = false,
     private val ccnc: Boolean = false,
+    private val hft1: Boolean = false,
     private val log: (String) -> Unit,
 ) {
     private class Subscription(val source: Boolean, val support: Boolean) {
@@ -62,6 +65,8 @@ internal class RouteGuidanceSession(
     private var nextHeartbeat = 0L
     private var dirty = false
     private var diagnostic: String? = null
+    var hudStatus: HudGuidanceStatus? = null
+        private set
     private var receiveSupport: Boolean? = null
     private var currentRoadLimits = emptyMap<Int, Int>()
     private var maneuverTextLimits = emptyMap<Int, Iap2Messages.GuidanceTextLimits>()
@@ -106,6 +111,11 @@ internal class RouteGuidanceSession(
         this.laneGuidanceSupported = laneGuidanceSupported
         this.maneuverSupported = maneuverSupported
         this.maneuverTextLimits = maneuverTextLimits
+        if (ccnc) {
+            for ((id, limits) in maneuverTextLimits.entries.take(8)) {
+                log("HUD: ccNC component=$id instruction_limit=${limits.instruction} next_road_limit=${limits.nextRoad} current_road_limit=${roadLimits[id]}")
+            }
+        }
         log("HUD: 0x1d01 receive_52xx=${supported?.toString() ?: "unknown"} receive_5204=$laneGuidanceSupported")
     }
 
@@ -189,9 +199,15 @@ internal class RouteGuidanceSession(
                 turn.autoManeuverSequence, turn.projectedHudSource)
         }
 
-    private fun waitingForTrip(cue: NavigationCue?): Boolean = cue?.state == 1 &&
+    private fun missingTrip(cue: NavigationCue?): Boolean = cue?.state == 1 &&
         (cue.estimatedArrivalEpochSeconds?.let { it > 0 } != true ||
             cue.remainingDistanceMeters?.let { it in 0..0xffff_ffffL } != true)
+
+    // HFT1 can be offered a real junction even when the gateway has no trip totals.
+    // Keep the junction distance in 0x0a only. Never infer arrival or route distance.
+    private fun waitingForTrip(cue: NavigationCue?): Boolean = missingTrip(cue) &&
+        !(hft1 && maneuverSupported && cue?.maneuver != null && cue.instruction.isNotBlank() &&
+            (cue.distanceMeters ?: 0L) > 0L)
 
     private fun hudCue(cue: NavigationCue?): NavigationCue? = if (waitingForTrip(cue)) {
         // MGU22 retains optional fields after state zero. Keep guidance inactive while
@@ -248,8 +264,12 @@ internal class RouteGuidanceSession(
     private fun distanceFields(first: Int, meters: Long): List<ByteArray> {
         // MGU22 display units are separate from the text: 0 = kilometers, 2 = meters.
         val kilometers = meters >= 1000
-        val text = if (kilometers) BigDecimal.valueOf(meters, 3).stripTrailingZeros().toPlainString()
-            else meters.toString()
+        // ccNC can display 4.8 km but renders a three-decimal value as 47xx km
+        // (#607). Keep the binary distance exact, including for the next maneuver.
+        val text = if (kilometers) {
+            val km = BigDecimal.valueOf(meters, 3)
+            (if (ccnc) km.setScale(1, RoundingMode.HALF_UP) else km).stripTrailingZeros().toPlainString()
+        } else meters.toString()
         return listOf(Iap2Csm.u32(first, meters), Iap2Csm.string(first + 1, text),
             Iap2Csm.u8(first + 2, if (kilometers) 0 else 2))
     }
@@ -326,7 +346,9 @@ internal class RouteGuidanceSession(
             subscribers.isEmpty() && cue?.state == 1 -> "source_ready_wait_subscription"
             subscribers.isEmpty() -> "wait_source_and_subscription"
             cue == null -> "subscribed_wait_source"
-            waitingForTrip(cue) -> "subscribed_wait_trip_metadata"
+            waitingForTrip(cue) || (missingTrip(cue) && subscribers.keys.none(::acceptsManeuver)) ->
+                "subscribed_wait_trip_metadata"
+            missingTrip(cue) -> "hft1_turn_without_full_trip"
             cue.state != 1 -> "subscribed_no_active_route"
             cue.maneuver == null -> "subscribed_unknown_maneuver"
             else -> "source_and_subscription_ready"
@@ -337,6 +359,14 @@ internal class RouteGuidanceSession(
         } else status
         if (diagnostic != sourceStatus) {
             diagnostic = sourceStatus
+            hudStatus = when (status) {
+                "disabled" -> null
+                "blocked_by_receive_declaration" -> HudGuidanceStatus.NOT_DECLARED
+                "source_ready_wait_subscription", "wait_source_and_subscription" -> HudGuidanceStatus.WAIT_SUBSCRIPTION
+                "subscribed_wait_trip_metadata" -> HudGuidanceStatus.WAIT_TRIP
+                "source_and_subscription_ready", "hft1_turn_without_full_trip" -> HudGuidanceStatus.READY
+                else -> HudGuidanceStatus.WAIT_SOURCE
+            }
             log("HUD: status=$sourceStatus subscribers=${subscribers.size}; source readiness is separate from vehicle subscription and display")
         }
         if (receiveSupport == false) return emptyList()
@@ -436,6 +466,14 @@ internal class RouteGuidanceSession(
             ) {
                 val replayFrame = if (supplemental) HudReplayFrame(checkNotNull(currentRoute), component, maneuverIndex) else null
                 fun canReplay() = replayFrame == null || receiverConfirmed?.invoke(replayFrame.route) == true
+                fun tripStillCurrent(latest: TripFields): Boolean {
+                    val required = requiredTrip ?: return true
+                    // An HFT1 status-only component is inactive without totals. An ETA
+                    // arriving on the same turn can activate it without changing distance.
+                    if (hft1 && !hasManeuver && current?.state == 1 && required.distance != null &&
+                        required.eta != latest.eta) return false
+                    return required.matchesCurrent(latest)
+                }
                 val sourceCurrent = liveCue?.let { lookup ->
                     {
                         val (liveEnabled, liveCue) = lookup()
@@ -448,7 +486,7 @@ internal class RouteGuidanceSession(
                             canReplay() &&
                             (!referencesLanes || source == laneGuidance(live)) &&
                             (reset == null || reset.hasFieldsMissingFrom(liveTrip)) &&
-                            (requiredTrip == null || requiredTrip.matchesCurrent(liveTrip)) &&
+                            tripStillCurrent(liveTrip) &&
                             // The native writer can still hold a ticket after STOP + START with the same cue.
                             subscription.active
                     }
@@ -460,7 +498,7 @@ internal class RouteGuidanceSession(
                         (!checksPreview || preview == sampledPreview) &&
                         (sourceCurrent != null || canReplay()) &&
                         (reset == null || cache.active && reset.hasFieldsMissingFrom(sampledTrip.forComponent(component))) &&
-                        (requiredTrip == null || requiredTrip.matchesCurrent(sampledTrip.forComponent(component))) &&
+                        (requiredTrip == null || tripStillCurrent(sampledTrip.forComponent(component))) &&
                         (!referencesLanes || source == laneSource) && laneCurrent() && (sourceCurrent?.invoke() != false)
                 }, commitStart = {
                     if (replayFrame != null) history.record(replayFrame.route, component, id, maneuverIndex)
@@ -589,10 +627,13 @@ internal class RouteGuidanceSession(
                     })
             }
             if (replayOnly && !replayStatus) continue
-            val fields = mutableListOf(Iap2Csm.u16(0, component), Iap2Csm.u8(1, current?.state ?: 0))
+            // A status-only component cannot display a junction. Do not activate it
+            // with an empty guidance payload just because another component can.
+            val statusCue = current?.takeUnless { !hasManeuver && missingTrip(it) }
+            val fields = mutableListOf(Iap2Csm.u16(0, component), Iap2Csm.u8(1, statusCue?.state ?: 0))
             var carriesRoad = false
-            if (current?.state == 1) {
-                val road = currentRoadLimits[component]?.let { textField(0x03, current.currentRoad, minOf(it, 512)) }
+            if (statusCue?.state == 1) {
+                val road = currentRoadLimits[component]?.let { textField(0x03, statusCue.currentRoad, minOf(it, 512)) }
                 if (road != null) {
                     fields += road
                     carriesRoad = true
@@ -600,9 +641,9 @@ internal class RouteGuidanceSession(
                     // Clear the earlier value once even if a new identification withdrew the limit.
                     fields += Iap2Csm.string(0x03, "")
                 }
-                current.estimatedArrivalEpochSeconds?.takeIf { it > 0 }?.let { fields += Iap2Csm.u64(0x05, it) }
-                current.remainingTimeSeconds?.takeIf { it >= 0 }?.let { fields += Iap2Csm.u64(0x06, it) }
-                current.remainingDistanceMeters?.takeIf { it in 0..0xffff_ffffL }?.let { meters ->
+                statusCue.estimatedArrivalEpochSeconds?.takeIf { it > 0 }?.let { fields += Iap2Csm.u64(0x05, it) }
+                statusCue.remainingTimeSeconds?.takeIf { it >= 0 }?.let { fields += Iap2Csm.u64(0x06, it) }
+                statusCue.remainingDistanceMeters?.takeIf { it in 0..0xffff_ffffL }?.let { meters ->
                     fields += distanceFields(0x07, meters)
                 }
             }
@@ -621,7 +662,7 @@ internal class RouteGuidanceSession(
             }
             if (subscription.source) fields += Iap2Csm.string(0x13, current?.sourceName ?: "HyperCar")
             if (subscription.support) fields += Iap2Csm.u8(0x14, if (enabled) 1 else 0)
-            val retainTrip: (() -> Unit)? = if (receiverTripCache != null && current?.state == 1) ({
+            val retainTrip: (() -> Unit)? = if (receiverTripCache != null && statusCue?.state == 1) ({
                 if (publishedTrip.components[component] === cache) {
                     cache.trip = trip.appliedAfter(cache.trip)
                     cache.active = true
@@ -644,7 +685,7 @@ internal class RouteGuidanceSession(
                 // undo the receiver's component cache update.
                 if (publishedTrip.components[component] !== cache) return@add true
                 if (current == null) publishedComponents.remove(component) else publishedComponents.add(component)
-                when (current?.state) {
+                when (statusCue?.state) {
                     null, 0 -> {
                         if (receiverTripCache == null) cache.trip = TripFields()
                         else cache.inactiveSentForMissingFields = true
@@ -660,17 +701,17 @@ internal class RouteGuidanceSession(
                 if (laneGroups == null) publishedLaneGuidance.remove(component) else publishedLaneGuidance.add(component)
                 // Replanning retains the last road until an active update can replace or clear it.
                 if (carriesRoad) publishedCurrentRoad.add(component)
-                else if (current?.state == 1 || receiverTripCache == null && current?.state != 5) publishedCurrentRoad.remove(component)
+                else if (statusCue?.state == 1 || receiverTripCache == null && statusCue?.state != 5) publishedCurrentRoad.remove(component)
                 if (subscribers[component] !== subscription) return@add true
                 if (!hasManeuver) subscription.maneuverWritten = null
                 if (preview == null) subscription.previewWritten = null
                 if (laneGroups == null) subscription.laneWritten = null
-                if (current?.state == 1 && current.routeGeneration != null && route != null) {
+                if (statusCue?.state == 1 && statusCue.routeGeneration != null && route != null) {
                     publishedActiveGuidance[component] = route
                     if (replayStatus) {
-                        log("HUD: replay started component=$component route=${current.routeGeneration} reason=receiver_ownership")
+                        log("HUD: replay started component=$component route=${statusCue.routeGeneration} reason=receiver_ownership")
                     }
-                } else if (current?.state != 5) publishedActiveGuidance.remove(component)
+                } else if (statusCue?.state != 5) publishedActiveGuidance.remove(component)
                 true
             }
         }

@@ -18,6 +18,13 @@
     <string name="phone_control">"控制 "</string>
     <string name="phone_ready">"✓ 就绪"</string>
     <string name="phone_negotiating">"协商中"</string>
+    <string name="phone_hud_not_declared">车机未声明支持 Wi-Fi 导航引导</string>
+    <string name="phone_hud_auth_timeout">Wi-Fi iAP2 认证超时，请在停车后重新连接</string>
+    <string name="phone_hud_auth_failed">Wi-Fi iAP2 认证失败</string>
+    <string name="phone_hud_wait_subscription">等待车机订阅导航引导</string>
+    <string name="phone_hud_wait_source">等待导航转向信息</string>
+    <string name="phone_hud_wait_trip">等待剩余里程和预计到达时间</string>
+    <string name="phone_hud_ready">车机已订阅，导航数据已就绪</string>
     <string name="phone_video_heading">"视频 "</string>
     <string name="phone_audio_counter_heading">"   ·   音频 "</string>
     <string name="phone_screen_owner_heading">"   ·   归属 "</string>
@@ -376,6 +383,8 @@
     <string name="phone_frame_rate">"帧率"</string>
     <string name="phone_frame_rate_hint">"所选帧率为目标值。车机声明的帧率上限更低时，以车机上限为准。"</string>
     <string name="phone_auto_connect_setting">"上车自动连接"</string>
+    <string name="phone_silent_launch">"启动应用时自动连接"</string>
+    <string name="phone_silent_launch_hint">"下次从桌面或系统自动指令打开应用时，尝试连接已配对车机，跳过蓝牙可发现弹窗。手动断开后的暂停仍有效。"</string>
     <string name="phone_auto_connect_ready">"启动条件已满足，可开启待机监听与自动重连"</string>
     <string name="phone_compatibility_caff">"主动尝试 iAP2（兼容）"</string>
     <string name="phone_compatibility_caff_choose_car">"请先在系统蓝牙中配对，再到本页的「目标车机」选中该设备。"</string>
@@ -461,6 +470,8 @@
     <string name="phone_carlife_calls_experimental">"CarLife+ 车机通话（实验）"</string>
     <string name="phone_carplus_calls">"Car+ 车机通话"</string>
     <string name="phone_xiaomi_calls">小米 CarWith 车机通话</string>
+    <string name="phone_carplus_wechat">"Car+ 微信通话音频（实验）"</string>
+    <string name="phone_carplus_wechat_hint">"将微信语音和视频通话的声音接入车机。需授权 Shizuku 和电话权限，仅对当前档案生效，重连后应用。"</string>
     <string name="phone_carplus_calls_hint">"仅控制当前车机档案的蜂窝通话桥接，不影响语音助手和地图。需启动并授权 Shizuku，下次连接生效。"</string>
     <string name="phone_carlife_calls_hint">"使用车机扬声器和麦克风进行蜂窝通话。需启动并授权 Shizuku，下次连接生效。"</string>
     <string name="phone_open_vehicle_connectivity">"打开手机车联"</string>
@@ -509,9 +520,9 @@
     <string name="phone_display_details">"%1$s × %2$s · %3$s fps（%4$s）"</string>
     <string name="phone_brand_yadea">雅迪</string>
     <string name="phone_feedback_title">"[反馈] %1$s · %2$s · %3$s"</string>
-    <string name="phone_feedback_body">"**环境**\n- HyperCar：%1$s\n- 设备：%2$s\n- 车机：%3$s（档案 %4$s）\n\n**现象**：&lt;!-- 一句话：连不上 / 图标不出现 / 黑屏 / 触摸 / 声音 --&gt;\n\n**日志**：请优先上传「下载/HyperCar」中最新的 .txt 日志，方便定位问题。无法上传时，请粘贴剪贴板中的日志摘要。\n\n&gt; 日志可能含车机名/SSID/蓝牙 MAC，介意可自行打码。"</string>
+    <string name="phone_feedback_body">"**环境**\n- HyperCar：%1$s\n- 设备：%2$s\n- 车机：%3$s（档案 %4$s）\n\n**现象**\n请填写操作步骤、异常表现和发生时间。\n\n**日志**\n请在连接前到「诊断」开启日志，复现后上传「下载/HyperCar」中最新的 .txt 文件。无法上传时，请粘贴剪贴板中的日志摘要。\n\n&gt; 提交前请遮盖车机名、SSID、蓝牙 MAC 等隐私信息。"</string>
     <string name="phone_feedback_compact_device">"%1$s｜Android %2$s（SDK %3$d）"</string>
-    <string name="phone_feedback_compact_body">"**环境**\n- HyperCar：%1$s\n- 设备：%2$s\n- 车机：%3$s（档案 %4$s）\n\n**现象**：\n\n**日志**：请优先上传「下载/HyperCar」中最新的 .txt 日志，方便定位问题。无法上传时，请粘贴剪贴板中的日志摘要。\n\n&gt; 提交前请检查并遮盖隐私信息。"</string>
+    <string name="phone_feedback_compact_body">"**环境**\n- HyperCar：%1$s\n- 设备：%2$s\n- 车机：%3$s（档案 %4$s）\n\n**现象**\n请填写操作步骤、异常表现和发生时间。\n\n**日志**\n请在连接前到「诊断」开启日志，复现后上传「下载/HyperCar」中最新的 .txt 文件。无法上传时，请粘贴剪贴板中的日志摘要。\n\n&gt; 提交前请遮盖车机名、SSID、蓝牙 MAC 等隐私信息。"</string>
     <string name="phone_feedback_product">"、product=%1$s"</string>
     <string name="phone_feedback_build">"（编译 %1$s）"</string>
     <string name="phone_feedback_device_summary">"%1$s（device=%2$s%3$s）｜Android %4$s（SDK %5$d）｜系统版本 %6$s%7$s"</string>

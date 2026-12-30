@@ -114,6 +114,7 @@ class Iap2Bluetooth internal constructor(
     /** 车机此刻是否在范围内（蓝牙链路已连上，或手机正连着它的 Wi-Fi）；只有启动时敲门才用。 */
     private val carPresent: (String) -> Boolean,
     private val onMfiResult: (Long, Boolean, () -> Boolean) -> Unit = { _, _, _ -> },
+    private val silentAttempt: () -> Long? = { null },
 ) {
     private val profileId = profile.protocolProfileId
     private val ccnc = profile.id == HeadUnitProfiles.HYUNDAI_CCNC_ID
@@ -1023,7 +1024,7 @@ class Iap2Bluetooth internal constructor(
         var failure: String? = null
         var queued = "none"
         fun withdraw(server: BluetoothServerSocket, primary: Boolean) {
-            if (!sameListener() || busy() || inbound() || probe.finished) return
+            if (!sameListener() || busy() || probe.finished || sessionInFlight()) return
             // No accept worker has ever owned this server. Bound the last read
             // to the rollback path, outside all monitors, never on a live listener.
             val socket = runCatching { server.accept(10) }.getOrNull() ?: return
@@ -1033,9 +1034,11 @@ class Iap2Bluetooth internal constructor(
                 val arrival = captureRfcommStamp(SystemClock.uptimeMillis())
                 val remote = safeAddress(socket.remoteDevice)
                 synchronized(this) {
-                    val stamp = probe.stagedArrival(arrival, selection, peer, remote)
-                    if (stamp != null && bmwProbe === probe &&
-                        matchesArrivalSelection(stamp, peer) && sameListener() && !busy() && !sessionInFlight() && !inbound()) {
+                    // Any accept can interrupt publication, including a rejected
+                    // peer. Only an admitted car can supersede a queued socket.
+                    if (bmwProbe !== probe || !sameListener() || busy() || sessionInFlight()) return@synchronized
+                    val stamp = probe.stagedArrival(arrival, selection, peer, remote, lastInboundAdmission.get())
+                    if (stamp != null && matchesArrivalSelection(stamp, peer)) {
                         acceptSocket(socket, worker, entry, stamp)
                         handedOff = true
                     }
@@ -1324,6 +1327,7 @@ class Iap2Bluetooth internal constructor(
         val ticket = sessions.ticket() ?: return
         if (!ccncTarget(device, peer, selection) || !selection.isCurrent(outboundCarSelection())) return
         val revision = worker.ccncLink.restart(peer)
+        val launch = silentAttempt()
         worker.outboundRetry.offer(Unit)
         val baseline = sessionStartCount
         fun current() = running && acceptWorker === worker && worker.ccncLink.revision == revision &&
@@ -1352,6 +1356,12 @@ class Iap2Bluetooth internal constructor(
                     java.lang.ref.Reference.reachabilityFence(owner)
                 }
             } else if (result?.startsWith("SKIP") != true && current()) {
+                // Bond refresh has its own Activity fallback outside ReconnectDiscoverability.
+                // Never dismiss an explicit manual request or the first pairing of another car.
+                if (!CcncLink.allowBondPrompt(launch, silentAttempt(), SettingsStore.isCarPaired(peer))) {
+                    log("BT-CCNC: skipped discoverability prompt for silent or retired launch")
+                    return@Thread
+                }
                 runCatching {
                     appContext.startActivity(Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE)
                         .putExtra(BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION, 180)

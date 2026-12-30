@@ -87,6 +87,23 @@ object CarUiCaster {
 
     val currentDisplayId: Int get() = displayId
 
+    /** One explicit phone action. No frame listener or readback during normal projection. */
+    internal suspend fun saveScreenshot(context: Context): Boolean = withContext(Dispatchers.IO) {
+        val page = MapController.touchPageStamp()
+        val request = MapController.stablePageRequest(page) ?: return@withContext false
+        fun source() = if (page.map) MapController.fullscreenEncoder else caster
+        val encoder = source() ?: return@withContext false
+        val binding = encoder.videoBinding
+        val surface = encoder.encoderSurface ?: return@withContext false
+        val receiver = CarReceiverUi.state.value.session
+        fun current() = running && encoder.isRunning && source() === encoder &&
+            MapController.stablePageRequest(page) === request && encoder.videoBinding === binding &&
+            encoder.encoderSurface === surface && surface.isValid && !MapController.mapPausedForLock &&
+            CarReceiverUi.state.value.let { it.session == receiver && it.screenOwned != false }
+        if (!current()) return@withContext false
+        saveCarFrame(context.contentResolver, surface, width, height, main, ::current)
+    }
+
     internal fun followMapDisplay(output: MapPreview.ProjectionOutput) {
         val home = privateHome as? DirectCarHome ?: return
         val display = output.display
@@ -429,7 +446,9 @@ object CarUiCaster {
                 val state = "$lockState shizukuMain=$mainAlive shizukuUser=${userService != null} " +
                     "displayId=$id $homeState screenOwner=$screenOwner video=${pipeline.videoStream}"
                 if (event != null || state != previous) {
-                    log("event=${event?.first ?: "state_changed"} eventElapsedMs=${event?.second ?: SystemClock.elapsedRealtime()} $state")
+                    val touch = touchListener?.inputSummary ?: "touch=unbound"
+                    log("event=${event?.first ?: "state_changed"} eventElapsedMs=${event?.second ?: SystemClock.elapsedRealtime()} " +
+                        "$state cycle=${MapController.screenCycle} $touch")
                     previous = state
                 }
                 val activityState = "$lockState $homeState"
@@ -1282,6 +1301,10 @@ object CarUiCaster {
         @Volatile private var retired = false
         @Volatile var lastPress: (() -> Boolean)? = null
             private set
+        // Cumulative per listener. Compare screen-off/on even when the sampled HID log is silent.
+        @Volatile private var currentDowns = 0L
+        @Volatile private var retiredDowns = 0L
+        val inputSummary get() = "touchEngine=$engineToken currentDowns=$currentDowns retiredDowns=$retiredDowns"
         private val gesture = CarTouchGesture()
 
         override fun onTouchFrame(engineGeneration: Long, screenGrant: Long, canvasWidth: Int, canvasHeight: Int,
@@ -1295,7 +1318,12 @@ object CarUiCaster {
             main.post {
                 if (retired) return@post
                 val current = grantCurrent() && MapController.touchPageStamp() == page
-                if (current && frame.masked == MotionEvent.ACTION_DOWN) lastPress = ::grantCurrent
+                if (frame.masked == MotionEvent.ACTION_DOWN) {
+                    if (current) {
+                        currentDowns++
+                        lastPress = ::grantCurrent
+                    } else retiredDowns++
+                }
                 gesture.dispatch(frame, grant, current) {
                     targetForDown(page, ::grantCurrent) { CarReceiverUi.state.value.screenOwned != false }
                 }
