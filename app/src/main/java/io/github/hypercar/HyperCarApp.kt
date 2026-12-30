@@ -41,10 +41,14 @@ class HyperCarApp : Application() {
         // 已有会话、非 CarPlay 目标或手动停止后的 10 分钟暂停期内跳过。
         kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Default).launch {
             if (!io.github.hypercar.shizuku.ShizukuTools.isReady) io.github.hypercar.shizuku.ShizukuTools.awaitWakeGrant()
-            if (SettingsStore.projectionTarget == io.github.hypercar.settings.ProjectionTarget.CarPlay &&
-                !HyperCarRepo.hasCurrentSession &&
-                io.github.hypercar.autowake.AutomaticConnectionResume.remaining(this@HyperCarApp) == 0L) {
+            val carPlay = SettingsStore.projectionTarget == io.github.hypercar.settings.ProjectionTarget.CarPlay
+            val busy = HyperCarRepo.hasCurrentSession
+            val pauseLeft = io.github.hypercar.autowake.AutomaticConnectionResume.remaining(this@HyperCarApp)
+            if (carPlay && !busy && pauseLeft == 0L) {
+                HyperCarRepo.log("AUTO: 进程启动即连接（后台启动也触发）shizuku=${io.github.hypercar.shizuku.ShizukuTools.isReady}")
                 HyperCarRepo.connect(this@HyperCarApp)
+            } else {
+                HyperCarRepo.log("AUTO: 进程启动未触发连接 carPlay=$carPlay 已有会话=$busy 暂停剩余ms=$pauseLeft")
             }
         }
         // 触发 RustCoreBridge 类加载（loadLibrary + nativeInitLogger）。
