@@ -137,6 +137,7 @@ class MainActivity : ComponentActivity() {
     // dialog or a multi-window focus change can pause an activity that is still visible.
     override fun onStart() {
         super.onStart()
+        connectOnResume = true
         if (++startedCount == 1) HyperCarRepo.onPhoneUiVisibility(true)
     }
 
@@ -148,6 +149,7 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         resumedCount.incrementAndGet()
+        connectIfNeededOnResume()
         if (io.github.hypercar.carui.CarUiSettings.takeFallbackNotice()) {
             android.widget.Toast.makeText(this, R.string.theme_legacy_fallback, android.widget.Toast.LENGTH_LONG).show()
         }
@@ -246,6 +248,21 @@ class MainActivity : ComponentActivity() {
                     .onFailure { finishDiscoverability(request, null) }
             }
         }
+
+    private var connectOnResume = false
+
+    /** 每次进入前台自动等同于点一次「启动连接」。由唯一的 onResume 调用；标记在唯一的 onStart 里置位。 */
+    private fun connectIfNeededOnResume() {
+        if (!connectOnResume) return
+        connectOnResume = false
+        // 已有会话时不重复发起（否则会重启正在等待的协商）；手动停止后的 10 分钟暂停期内也不打扰。
+        if (HyperCarRepo.hasCurrentSession ||
+            io.github.hypercar.autowake.AutomaticConnectionResume.remaining(applicationContext) > 0) return
+        val host = WeakReference(this)
+        HyperCarRepo.connect(applicationContext) { stillWaiting, request ->
+            host.get()?.requestDiscoverability(stillWaiting, request)
+        }
+    }
 
     @Suppress("DEPRECATION")
     override fun onRetainCustomNonConfigurationInstance(): Any? = pendingDiscoverability
