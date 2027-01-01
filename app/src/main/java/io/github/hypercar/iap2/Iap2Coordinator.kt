@@ -56,6 +56,8 @@ data class CarPlayEndpoint(
     val legacyWifiConfiguration: Boolean = false,
     /** A matching 0x4301 may carry 0x5703 evidence for pairing, never for legacy discovery. */
     val matchesLive5703: Boolean = false,
+    /** The current 0x4301 explicitly declared transition mode, before history/route merging. */
+    val declaresTransition: Boolean = false,
 ) {
     val verifiedAirplayNetworkHandle: Long? get() = airplayRouteBinding?.networkHandle
     internal fun matchesHotspotRequest(next: CarPlayEndpoint, associated: Boolean = false): Boolean =
@@ -67,7 +69,7 @@ data class CarPlayEndpoint(
         } } == true
     internal fun changesHotspotCredentials(next: CarPlayEndpoint): Boolean =
         ssid != null && next.ssid != null && ssid != next.ssid ||
-            passphrase != null && next.passphrase != null && (passphrase != next.passphrase ||
+            passphrase != null && next.passphrase != null && (!io.github.hypercar.net.RawWpaKey.same(passphrase, next.passphrase) ||
                 ssid != null && next.ssid != null && !matchesHotspotRequest(next))
     internal val sourceIsCurrent: Boolean get() = sourceGeneration?.isCurrent != false
 
@@ -233,6 +235,11 @@ class Iap2Coordinator(
     val isRunning: Boolean get() = bluetooth?.isRunning == true
     internal val activeRegistration: Long? get() = bluetooth?.activeRegistration
     internal val activeEndpointSource get() = bluetooth?.activeEndpointSource
+    internal fun markTrackBoundary() { bluetooth?.markTrackBoundary() }
+    internal fun trackKeys(peer: String?, attempt: Long): Iap2TrackKeys? {
+        val current = bluetooth ?: return null
+        return current.trackKeys(peer, attempt)?.takeIf { bluetooth === current }
+    }
     internal fun confirmsId9U12(peer: String?, attempt: Long) =
         bluetooth?.confirmsId9U12(peer, attempt) == true
     internal val endedRegistration: Long? get() = bluetooth?.endedRegistration

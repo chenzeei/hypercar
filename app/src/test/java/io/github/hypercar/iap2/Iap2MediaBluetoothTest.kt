@@ -85,6 +85,53 @@ class Iap2MediaBluetoothTest {
         session.pumpIncomingForever()
     }
 
+    @Test fun bmwTrackEvidenceUsesTheEarliestFragmentAndKeepsTheNextCompletePress() {
+        for (oldPart in 0..2) checkTrackFragments(oldPart)
+    }
+
+    private fun checkTrackFragments(oldPart: Int) {
+        val channel = Channel(identificationExchange = identity())
+        val physicalOrder = ArrayDeque<Long>()
+        val link = object : Iap2LinkChannel by channel {
+            override var controlIngressOrder = 0L
+            override var trackIngressBoundary = 0L
+            override fun recvControl(timeoutMillis: Long): ByteArray? =
+                channel.recvControl(timeoutMillis)?.also {
+                    controlIngressOrder = physicalOrder.removeFirstOrNull() ?: (controlIngressOrder + 1)
+                }
+        }
+        val keys = mutableListOf<Int>()
+        val sender = Iap2SenderSession(link, {}, profile = HeadUnitProfiles.BMW_ID85,
+            nanoTime = { channel.time }, verifyAccessory = ::fixtureProof,
+            onGuardedMediaKey = { usage, _, _ -> keys += usage })
+        sender.run(10_000)
+        val press = report(1)
+        // RFCOMM sequence repair may deliver an earlier physical fragment last.
+        // Split inside the marker and the message ID, before the usage is known.
+        val cutoff = link.controlIngressOrder + 1
+        link.trackIngressBoundary = cutoff
+        for (part in 0..2) physicalOrder.addLast(if (part == oldPart) cutoff else cutoff + 1 + part)
+        channel.queue += start() + press.copyOf(1)
+        channel.queue += press.copyOfRange(1, 5)
+        val tail = press.copyOfRange(5, press.size)
+        if (oldPart == 2) {
+            physicalOrder.addLast(cutoff + 4)
+            channel.queue += tail
+            channel.queue += report(2)
+        } else {
+            // The next key starts inside the same fresh link packet as the old tail.
+            channel.queue += tail + report(2)
+        }
+        channel.onIdleRead = {
+            assertEquals("previous", sender.trackKeys()!!.observedSince(Long.MIN_VALUE))
+            assertNull(sender.trackKeys(Iap2EndpointGeneration()))
+        }
+        channel.endWhenEmpty = true
+        sender.pumpIncomingForever()
+        assertEquals(listOf(0xb6), keys)
+        assertNull(sender.trackKeys())
+    }
+
     @Test fun bluetoothSeekAfterAuthenticationIsRevokedByStop() {
         val channel = Channel(subscribeEarly = true)
         val state = Iap2NowPlaying(title = "seekable", status = 2, canSeek = true, durationMs = 60000)
@@ -1003,6 +1050,25 @@ class Iap2MediaBluetoothTest {
         assertEquals(listOf(0x1d02, 0x5702, 0x1d02), channel.sent.filter { it in setOf(0x1d02, 0x5702, 0x4300) })
     }
 
+    @Test fun onlyTheReportDeclaringTransitionCanAuthorizeSaeNotAnInheritedSecurityType() {
+        val channel = Channel()
+        val endpoints = mutableListOf<CarPlayEndpoint>()
+        val sender = Iap2SenderSession(channel, {}, onEndpoint = endpoints::add,
+            receiverAddress = "00:11:22:33:44:55", profile = HeadUnitProfiles.WINPLAY,
+            nanoTime = { channel.time }, verifyAccessory = ::fixtureProof)
+        sender.run(10_000)
+        endpoints.clear()
+        val ap = Iap2Csm.string(0, "new-ap") + Iap2Csm.string(1, "new-password") + Iap2Csm.u8(2, 157)
+        channel.queue += Iap2Csm.encode(0x4301, Iap2Csm.group(1, ap + Iap2Csm.u8(4, 3))) +
+            Iap2Csm.encode(0x4301, Iap2Csm.group(1, ap)) +
+            Iap2Csm.encode(0x4301, Iap2Csm.group(1, Iap2Csm.string(3, "192.168.6.2")) +
+                Iap2Csm.u32(Iap2Messages.START_SESSION_AIRPLAY_PORT, 7200))
+        channel.endWhenEmpty = true
+        sender.pumpIncomingForever()
+        assertEquals(listOf(3, 3, 3), endpoints.map { it.wifiSecurityType })
+        assertEquals(listOf(true, false, false), endpoints.map { it.declaresTransition })
+    }
+
     @Test fun newHotspotCapabilitiesSurviveAddressOnlyReportsAndDoNotRestoreOldSecurity() {
         val channel = Channel()
         val endpoints = mutableListOf<CarPlayEndpoint>()
@@ -1823,6 +1889,44 @@ class Iap2MediaBluetoothTest {
         assertEquals("valid-ap", reports.single().ssid)
         assertTrue(reports.single().ipAddresses.isEmpty())
         assertFalse(lines.any { invalid in it || "rejected-ap" in it || "仍回调端点" in it })
+    }
+
+    @Test fun supportedRawWpaKeyIsPublishedInCanonicalFormAndStaysOutOfTheLog() {
+        val key = "0123456789abcdef".repeat(4)
+        val channel = Channel(wifiReply = wifiCredentials("raw-key-ap", key.uppercase()))
+        val lines = mutableListOf<String>()
+        val reports = mutableListOf<CarPlayEndpoint>()
+        val sender = Iap2SenderSession(channel, lines::add, onEndpoint = reports::add,
+            profile = HeadUnitProfiles.WINPLAY, nanoTime = { channel.time }, verifyAccessory = ::fixtureProof,
+            rawWifiRequestSupported = { it.passphrase == key && it.securityType == 2 })
+        assertEquals("raw-key-ap", sender.run(10_000).ssid)
+        assertEquals(key, reports.last().passphrase)
+        assertFalse(lines.any { it.contains(key, ignoreCase = true) || "credentials ignored" in it })
+    }
+
+    @Test fun unsupportedRawRequestCannotRetireWorkingCredentialsOrPublishItsRoute() {
+        val key = "0123456789ABCDEF".repeat(4)
+        val lines = mutableListOf<String>()
+        val reports = mutableListOf<CarPlayEndpoint>()
+        val channel = Channel()
+        val sender = Iap2SenderSession(channel, lines::add, onEndpoint = reports::add,
+            profile = HeadUnitProfiles.WINPLAY, nanoTime = { channel.time }, verifyAccessory = ::fixtureProof,
+            rawWifiRequestSupported = { false })
+        assertEquals("fixture-ap", sender.run(10_000).ssid)
+        reports.clear()
+        channel.queue += wifiCredentials("fixture-ap", key) +
+            Iap2Csm.encode(0x4301, Iap2Csm.group(1, Iap2Csm.string(0, "fixture-ap"),
+                Iap2Csm.string(1, key), Iap2Csm.string(3, "192.168.5.8"), Iap2Csm.u8(4, 3)) +
+                Iap2Csm.u32(2, 7000)) +
+            Iap2Csm.encode(0x4301, Iap2Csm.group(1, Iap2Csm.string(3, "192.168.5.2")) + Iap2Csm.u32(2, 7000))
+        channel.endWhenEmpty = true
+        sender.pumpIncomingForever()
+        val route = reports.single()
+        assertEquals("fixture-pass", route.passphrase)
+        assertEquals(listOf("192.168.5.2"), route.ipAddresses)
+        for (message in listOf("5703", "4301"))
+            assertTrue(lines.any { message in it && "raw_wpa_key_unsupported" in it })
+        assertFalse(lines.any { it.contains(key, ignoreCase = true) })
     }
 
     @Test fun unsupportedSecurityNeverPublishesOrReplacesTheCurrentRoute() {

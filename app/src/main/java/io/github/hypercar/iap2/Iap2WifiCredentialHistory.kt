@@ -1,6 +1,7 @@
 package io.github.hypercar.iap2
 
 import io.github.hypercar.net.CarWifiRequestIdentity
+import io.github.hypercar.net.RawWpaKey
 import java.util.Locale
 
 /** Credential history belongs to a connection attempt, even when RFCOMM has to reconnect. */
@@ -14,7 +15,7 @@ class Iap2WifiCredentialHistory {
     }
 
     class Receiver internal constructor() {
-        private data class RetiredRequest(val securityType: Int?, val bssid: String?)
+        private data class RetiredRequest(val securityType: Int?, val bssid: String?, val transitionSae: Boolean)
 
         private class Hotspot(var credential: Iap2Messages.WifiConfiguration? = null) {
             val supersededCredentials = HashMap<String, Iap2Messages.WifiConfiguration?>()
@@ -25,7 +26,14 @@ class Iap2WifiCredentialHistory {
             var start: Iap2Messages.StartSession? = null
         }
 
-        internal class CacheBinding(val ssid: String, val password: String)
+        internal class CacheBinding(val ssid: String, password: String) {
+            val password = RawWpaKey.canonical(password)
+        }
+
+        private fun Iap2Messages.WifiConfiguration.normalized(): Iap2Messages.WifiConfiguration {
+            val key = RawWpaKey.canonical(passphrase)
+            return if (key == passphrase) this else copy(passphrase = key)
+        }
 
         internal data class Resolution(
             val start: Iap2Messages.StartSession,
@@ -50,7 +58,8 @@ class Iap2WifiCredentialHistory {
         internal fun rememberAppliedCache(ssid: String, password: String) {
             val hotspot = hotspots.getOrPut(ssid, ::Hotspot)
             // The cache supplies a historical password. Bluetooth supplies the current configuration.
-            if (hotspot.credential?.passphrase != password) hotspot.supersededCredentials.putIfAbsent(password, null)
+            val key = RawWpaKey.canonical(password)
+            if (hotspot.credential?.passphrase != key) hotspot.supersededCredentials.putIfAbsent(key, null)
         }
 
         @Synchronized
@@ -108,8 +117,8 @@ class Iap2WifiCredentialHistory {
         internal fun resolveLegacy(reported: Iap2Messages.WifiConfiguration,
             currentWifi: Iap2Messages.WifiConfiguration? = null): Iap2Messages.WifiConfiguration? {
             val hotspot = hotspots[reported.ssid]
-            val current = hotspot?.credential ?: currentWifi
-            val credential = inheritReportedDetails(reported, current)
+            val current = hotspot?.credential ?: currentWifi?.normalized()
+            val credential = inheritReportedDetails(reported.normalized(), current)
             if (isRetiredRecoveryCredential(credential.ssid, credential.passphrase, credential.securityType, credential.bssid) ||
                 isSupersededSecurity(credential, hotspot)) return null
             if (hotspot != null && current != null && current.passphrase != credential.passphrase &&
@@ -124,33 +133,37 @@ class Iap2WifiCredentialHistory {
             securityType: Int? = null, channel: Int? = null, bssid: String? = null) {
             if (isRetiredRecoveryCredential(ssid, password, securityType, bssid)) return
             val hotspot = hotspots[ssid] ?: return
-            val selected = hotspot.credential?.takeIf { it.passphrase == password }
-                ?: hotspot.supersededCredentials[password] ?: return
+            val key = RawWpaKey.canonical(password)
+            val selected = hotspot.credential?.takeIf { it.passphrase == key }
+                ?: hotspot.supersededCredentials[key] ?: return
             rememberCurrent(hotspot, selected.copy(securityType = securityType ?: selected.securityType,
                 channel = channel ?: selected.channel, bssid = bssid))
             if (lost != null && !lost.matchesRecoveryRequest(ssid, password, securityType ?: selected.securityType, bssid)) {
-                retireRecoveryCredential(lost.ssid, lost.passphrase, lost.securityType, lost.bssid)
+                retireRecoveryCredential(lost)
             }
             activeSsid = ssid
         }
 
+        internal fun retireRecoveryCredential(ssid: String, password: String, securityType: Int? = null, bssid: String? = null) =
+            retireRecoveryCredential(CarWifiRequestIdentity(ssid, password, securityType, bssid))
+
         @Synchronized
-        internal fun retireRecoveryCredential(ssid: String, password: String, securityType: Int? = null, bssid: String? = null) {
-            hotspots.getOrPut(ssid, ::Hotspot).retiredRecoveryRequests.getOrPut(password, ::HashSet)
-                .add(RetiredRequest(securityType, bssid))
+        internal fun retireRecoveryCredential(lost: CarWifiRequestIdentity) {
+            hotspots.getOrPut(lost.ssid, ::Hotspot).retiredRecoveryRequests.getOrPut(RawWpaKey.canonical(lost.passphrase), ::HashSet)
+                .add(RetiredRequest(lost.securityType, lost.bssid, lost.transitionSae))
         }
 
         @Synchronized
         internal fun isRetiredRecoveryCredential(ssid: String, password: String, securityType: Int? = null,
             bssid: String? = null): Boolean =
-            hotspots[ssid]?.retiredRecoveryRequests?.get(password)?.any { previous ->
-                CarWifiRequestIdentity(ssid, password, previous.securityType, previous.bssid)
+            hotspots[ssid]?.retiredRecoveryRequests?.get(RawWpaKey.canonical(password))?.any { previous ->
+                CarWifiRequestIdentity(ssid, password, previous.securityType, previous.bssid, previous.transitionSae)
                     .matchesRecoveryRequest(ssid, password, securityType, bssid)
             } == true
 
         @Synchronized
         internal fun commitStart(resolution: Resolution) {
-            val credential = resolution.credential ?: return
+            val credential = resolution.credential?.normalized() ?: return
             val hotspot = hotspots.getOrPut(credential.ssid, ::Hotspot)
             if (resolution.start.wirelessAp != null && !resolution.replayedPassword) {
                 rememberCurrent(hotspot, credential, trackSecurityChange = true)
@@ -169,7 +182,7 @@ class Iap2WifiCredentialHistory {
         ): Resolution? {
             val reported = start.wirelessAp
             if (reported == null) {
-                val candidate = (hotspots[activeSsid]?.credential ?: currentWifi)?.takeUnless {
+                val candidate = (hotspots[activeSsid]?.credential ?: currentWifi?.normalized())?.takeUnless {
                     isRetiredRecoveryCredential(it.ssid, it.passphrase, it.securityType, it.bssid)
                 }
                 val partial = start.partialWirelessAp
@@ -179,7 +192,7 @@ class Iap2WifiCredentialHistory {
             }
             val hotspot = hotspots[reported.ssid]
             val current = hotspot?.credential
-            val ap = inheritReportedDetails(reported, current ?: currentWifi)
+            val ap = inheritReportedDetails(reported.normalized(), current ?: currentWifi?.normalized())
             if (isRetiredRecoveryCredential(ap.ssid, ap.passphrase, ap.securityType, ap.bssid)) return null
             if (ap.ssid != activeSsid && hotspot?.cachePasswordsReplacedByDifferentSsid?.contains(ap.passphrase) == true) return null
             if (isSupersededSecurity(ap, hotspot)) return null
