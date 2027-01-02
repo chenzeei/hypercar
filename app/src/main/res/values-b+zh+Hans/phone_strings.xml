@@ -383,6 +383,8 @@
     <string name="phone_frame_rate">"帧率"</string>
     <string name="phone_frame_rate_hint">"所选帧率为目标值。车机声明的帧率上限更低时，以车机上限为准。"</string>
     <string name="phone_auto_connect_setting">"上车自动连接"</string>
+    <string name="phone_proactive_profile">"实验：手机先主动连车机音频"</string>
+    <string name="phone_proactive_profile_hint">"开始连接时，手机主动去连车机的通话和音乐（像 iPhone 上车那样），希望车机随后自己发起 CarPlay。建议配合保留通话/音乐的车机档案使用。"</string>
     <string name="phone_silent_launch">"启动应用时自动连接"</string>
     <string name="phone_silent_launch_hint">"下次从桌面或系统自动指令打开应用时，尝试连接已配对车机，跳过蓝牙可发现弹窗。手动断开后的暂停仍有效。"</string>
     <string name="phone_auto_connect_ready">"启动条件已满足，可开启待机监听与自动重连"</string>
