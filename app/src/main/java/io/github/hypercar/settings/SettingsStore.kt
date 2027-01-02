@@ -171,6 +171,14 @@ object SettingsStore {
             SettingsRevision.bump()
         }
 
+    /** 实验：进入连接流程时，手机主动去连车机的通话/音乐（模拟 iPhone 上车），默认关。 */
+    internal var proactiveProfileConnect: Boolean
+        get() = p().getBoolean("proactive_profile_connect", false)
+        set(value) {
+            p().edit().putBoolean("proactive_profile_connect", value).apply()
+            SettingsRevision.bump()
+        }
+
     internal fun compatibilityCaffEnabled(mac: String?): Boolean =
         io.github.hypercar.session.PairingEvidence.receiverKey(mac)?.let {
             p().getBoolean(KEY_COMPATIBILITY_CAFF + it, false)
