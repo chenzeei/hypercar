@@ -259,6 +259,7 @@ class MainActivity : ComponentActivity() {
         if (HyperCarRepo.hasCurrentSession ||
             io.github.hypercar.autowake.AutomaticConnectionResume.remaining(applicationContext) > 0) return
         val host = WeakReference(this)
+        io.github.hypercar.bluetooth.BtProfiles.proactiveConnect(applicationContext)
         HyperCarRepo.connect(applicationContext) { stillWaiting, request ->
             host.get()?.requestDiscoverability(stillWaiting, request)
         }
