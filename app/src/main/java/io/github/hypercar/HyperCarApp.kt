@@ -47,6 +47,7 @@ class HyperCarApp : Application() {
             if (carPlay && !busy && pauseLeft == 0L) {
                 HyperCarRepo.log("AUTO: 进程启动即连接（后台启动也触发）shizuku=${io.github.hypercar.shizuku.ShizukuTools.isReady}")
                 HyperCarRepo.connect(this@HyperCarApp)
+                io.github.hypercar.bluetooth.BtProfiles.proactiveConnect(this@HyperCarApp)
             } else {
                 HyperCarRepo.log("AUTO: 进程启动未触发连接 carPlay=$carPlay 已有会话=$busy 暂停剩余ms=$pauseLeft")
             }
