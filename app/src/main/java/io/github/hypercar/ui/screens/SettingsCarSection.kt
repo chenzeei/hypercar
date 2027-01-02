@@ -424,6 +424,14 @@ internal fun AutoConnectSection(startup: io.github.hypercar.session.StartupReadi
                     onCheckedChange = HyperCarRepo::setSilentLaunch,
                 )
                 HorizontalDivider(color = StrokeGlass.copy(alpha = 0.5f))
+                SwitchRow(
+                    title = stringResource(R.string.phone_proactive_profile),
+                    subtitle = stringResource(R.string.phone_proactive_profile_hint),
+                    checked = SettingsStore.proactiveProfileConnect,
+                    enabled = true,
+                    onCheckedChange = { SettingsStore.proactiveProfileConnect = it },
+                )
+                HorizontalDivider(color = StrokeGlass.copy(alpha = 0.5f))
             }
             SwitchRow(
                 title = stringResource(R.string.phone_compatibility_caff),
