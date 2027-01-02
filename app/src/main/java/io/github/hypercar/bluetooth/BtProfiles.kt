@@ -19,6 +19,11 @@ import io.github.hypercar.session.AsyncLogcat as Log
 import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Locale
@@ -234,6 +239,64 @@ object BtProfiles {
             }
         }
         return done()
+    }
+
+    /** 主动连接该设备的通话(HFP)与媒体(A2DP)；返回已发出连接请求的配置文件名。须在后台线程调用。 */
+    internal fun connect(context: Context, device: BluetoothDevice): List<String> =
+        listOf(BluetoothProfile.HEADSET, BluetoothProfile.A2DP).mapNotNull { id ->
+            val service = proxy(context, id) ?: return@mapNotNull null
+            if (connectProfile(service, device)) profileName(id) else null
+        }
+
+    private fun connectProfile(proxy: BluetoothProfile, device: BluetoothDevice): Boolean =
+        try {
+            proxy.javaClass.getMethod("connect", BluetoothDevice::class.java)
+                .invoke(proxy, device)
+                ?.let { it as? Boolean }
+                ?: true
+        } catch (_: Throwable) {
+            false
+        }
+
+    private val proactiveRunning = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val proactiveScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+    /**
+     * 实验开关 [io.github.hypercar.settings.SettingsStore.proactiveProfileConnect]：
+     * 手机主动去连目标车机的 HFP/A2DP，最多 3 次、每次间隔 12 秒；已有会话或车机音频已在线则停止。
+     * 同一时刻只跑一轮。所有结果写入 BT-PROACTIVE 日志。
+     */
+    fun proactiveConnect(context: Context) {
+        if (!io.github.hypercar.settings.SettingsStore.proactiveProfileConnect) return
+        if (!proactiveRunning.compareAndSet(false, true)) return
+        val app = context.applicationContext
+        fun log(line: String) = io.github.hypercar.session.HyperCarRepo.log(line)
+        proactiveScope.launch {
+            try {
+                val mac = io.github.hypercar.settings.SettingsStore.targetCarMac?.takeIf { it.isNotBlank() }
+                val adapter = (app.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
+                if (mac == null) { log("BT-PROACTIVE: 未选定车机，跳过"); return@launch }
+                if (adapter == null || !adapter.isEnabled) { log("BT-PROACTIVE: 蓝牙未开启，跳过"); return@launch }
+                if (ContextCompat.checkSelfPermission(app, Manifest.permission.BLUETOOTH_CONNECT) !=
+                    PackageManager.PERMISSION_GRANTED) { log("BT-PROACTIVE: 无蓝牙连接权限，跳过"); return@launch }
+                val device = runCatching { adapter.getRemoteDevice(mac) }.getOrNull()
+                if (device == null) { log("BT-PROACTIVE: 无法解析车机地址，跳过"); return@launch }
+                repeat(3) { n ->
+                    if (io.github.hypercar.session.HyperCarRepo.hasCurrentSession) {
+                        log("BT-PROACTIVE: 已有会话，停止"); return@launch
+                    }
+                    val online = connectedNames(app, mac)
+                    if (online.isNotEmpty()) { log("BT-PROACTIVE: 车机音频已在线 $online，停止"); return@launch }
+                    val sent = connect(app, device)
+                    log("BT-PROACTIVE: 第${n + 1}次主动连接车机 已请求=$sent")
+                    delay(12_000L)
+                }
+            } catch (t: Throwable) {
+                log("BT-PROACTIVE: 异常 ${t.javaClass.simpleName}: ${t.message}")
+            } finally {
+                proactiveRunning.set(false)
+            }
+        }
     }
 
     private fun proxy(
