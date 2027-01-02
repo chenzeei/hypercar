@@ -383,6 +383,8 @@
     <string name="phone_frame_rate">"Frame rate"</string>
     <string name="phone_frame_rate_hint">"The selected frame rate is a target. A lower limit reported by the head unit takes priority."</string>
     <string name="phone_auto_connect_setting">"Auto-connect when entering the car"</string>
+    <string name="phone_proactive_profile">"Experimental: phone connects car audio first"</string>
+    <string name="phone_proactive_profile_hint">"When a connection starts, the phone itself connects the car\'s call and media audio, like an iPhone would, hoping the car then starts CarPlay by itself. Works best with a profile that keeps call/media audio."</string>
     <string name="phone_silent_launch">"Auto-connect on app launch"</string>
     <string name="phone_silent_launch_hint">"Next time you open the app from the launcher or an automation, try connecting to a paired car without a Bluetooth discoverability prompt. Manual disconnect pauses still apply."</string>
     <string name="phone_auto_connect_ready">"Ready to listen in standby and reconnect automatically"</string>
